@@ -11,6 +11,52 @@ from core.models.gateway import ChatMessage, ModelResponse, ModelUnavailable, To
 from core.events.schema import ulid
 
 
+# Models pulled on this machine, cached for the life of the process. Asking
+# Ollama is a localhost round-trip; asking it once per adapter build is free,
+# asking it per turn would not be.
+_TAGS_CACHE: dict[str, tuple[str, ...]] = {}
+
+
+def installed_models(base_url: str) -> tuple[str, ...]:
+    """Model names Ollama has pulled, or () if it cannot be reached."""
+    key = base_url.rstrip("/")
+    if key in _TAGS_CACHE:
+        return _TAGS_CACHE[key]
+    try:
+        resp = httpx.get(f"{key}/api/tags", timeout=3.0)
+        resp.raise_for_status()
+        names = tuple(m["name"] for m in resp.json().get("models", []))
+    except Exception:
+        names = ()
+    _TAGS_CACHE[key] = names
+    return names
+
+
+def resolve_model(base_url: str, model: str) -> str:
+    """Turn the configured model name into one Ollama can actually serve.
+
+    "auto" picks the best pulled model from `LOCAL_MODEL_PREFERENCE`; an explicit
+    name is honoured as given (including a bare `llama3.2` for a pulled
+    `llama3.2:latest`, which Ollama resolves itself). With Ollama unreachable the
+    preference list's floor is returned, so the error the user sees is "Ollama is
+    not running" rather than something about model names."""
+    from core.config import LOCAL_MODEL_PREFERENCE
+
+    if model and model != "auto":
+        return model
+    names = installed_models(base_url)
+    bare = {n.split(":")[0] for n in names}
+    for want in LOCAL_MODEL_PREFERENCE:
+        if want in names or want in bare or f"{want}:latest" in names:
+            return want
+    # Nothing from the preference list is pulled: use whatever generative model
+    # IS there before giving up (embedding-only models excluded by name).
+    for n in names:
+        if "embed" not in n:
+            return n
+    return LOCAL_MODEL_PREFERENCE[-1]
+
+
 class OllamaAdapter:
     name = "ollama"
     local = True  # runs on-device; the Gateway may serve Tier-0 data here
@@ -30,7 +76,7 @@ class OllamaAdapter:
         repeat_penalty: float = 1.15,
     ) -> None:
         self._base_url = base_url.rstrip("/")
-        self._model = model
+        self._model = resolve_model(self._base_url, model)
         self._transport = transport  # injectable for tests
         self._keep_alive = keep_alive  # keep the model resident: no ~77s cold reloads
         self._num_predict = num_predict  # cap the reply so a local turn stays snappy

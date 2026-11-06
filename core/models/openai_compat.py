@@ -338,6 +338,22 @@ class OpenAICompatAdapter:
                 )
             if resp.status_code >= 500:
                 raise ModelUnavailable(self.name, f"server error ({resp.status_code})")
+            if resp.status_code == 404:
+                # A retired model name. Providers decommission models on their own
+                # schedule and answer the old name with a 404 forever after, so this
+                # is permanent for this config — but another provider, or the local
+                # model, can still answer the turn. Falling back beats failing: the
+                # alternative (and what used to happen) is every turn dying on a
+                # 404 while a working local model sits idle.
+                try:
+                    message = str(resp.json().get("error", {}).get("message", ""))
+                except ValueError:
+                    message = ""
+                raise ModelUnavailable(
+                    self.name,
+                    message or f"model '{self.model}' not found (retired or no access)",
+                    daily=True,  # it will not start existing later today
+                )
             if resp.status_code == 400:
                 try:
                     err = resp.json().get("error", {})

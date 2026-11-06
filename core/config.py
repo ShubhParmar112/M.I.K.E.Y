@@ -11,14 +11,16 @@ def _default_home() -> Path:
     return Path(os.environ.get("MIKEY_HOME", str(Path.home() / ".mikey")))
 
 
-# Cloud providers M.I.K.E.Y can speak to, in the order they are preferred when no
-# provider is named — and, past the first, the order of the failover chain. The
-# key of each is what decides whether it is available at all.
+# Cloud providers M.I.K.E.Y *can* speak to — none of which it speaks to by
+# default. M.I.K.E.Y is keyless and on-device: the local model answers every
+# turn, nothing is sent anywhere, and no API key is read even if one happens to
+# be sitting in the environment.
 #
-# The ordering is "best answer first, then whatever is still free": Anthropic when
-# it is paid for, then Groq (fastest, but the smallest free daily allowance by an
-# order of magnitude), then the roomier free tiers. Running out of one is then a
-# step sideways to another cloud model rather than a fall onto the 3B local one.
+# That last clause is the point. An exported GROQ_API_KEY used to silently make
+# a cloud provider primary, which is how a decommissioned remote model
+# (llama-3.3-70b-versatile, retired by Groq) turned every single turn into a
+# 404 on a machine that had a perfectly good local model running the whole time.
+# Keys are now opt-in and explicit: set MIKEY_ALLOW_CLOUD=1 to let them count.
 CLOUD_PROVIDERS: tuple[tuple[str, str], ...] = (
     ("anthropic", "ANTHROPIC_API_KEY"),
     ("groq", "GROQ_API_KEY"),
@@ -26,9 +28,33 @@ CLOUD_PROVIDERS: tuple[tuple[str, str], ...] = (
     ("gemini", "GEMINI_API_KEY"),
 )
 
+# Local models worth being, in descending order of how well they hold a persona
+# and call tools, filtered at startup by what is actually pulled. The list is a
+# preference, not a requirement: whatever is installed wins, and llama3.2 is the
+# floor because it is small enough to be on any machine that runs Ollama at all.
+LOCAL_MODEL_PREFERENCE: tuple[str, ...] = (
+    "qwen3:14b",
+    "qwen3:8b",
+    "qwen2.5:7b-instruct",
+    "llama3.1:8b",
+    "mistral-nemo",
+    "llama3.2",
+)
+
+
+def cloud_enabled() -> bool:
+    """Whether API keys in the environment are allowed to mean anything.
+
+    Off unless MIKEY_ALLOW_CLOUD says otherwise. A key present on the machine is
+    not consent to use it."""
+    return os.environ.get("MIKEY_ALLOW_CLOUD", "0").lower() not in ("0", "", "false", "no", "off")
+
 
 def available_cloud_providers() -> list[str]:
-    """Cloud providers with a key present, in preference order."""
+    """Cloud providers with a key present, in preference order — empty unless
+    cloud use has been explicitly turned on."""
+    if not cloud_enabled():
+        return []
     return [name for name, env in CLOUD_PROVIDERS if os.environ.get(env)]
 
 
@@ -48,11 +74,15 @@ class Config:
     ollama_base_url: str = field(
         default_factory=lambda: os.environ.get("MIKEY_OLLAMA_URL", "http://localhost:11434")
     )
+    # "auto" resolves at startup to the best model actually pulled (see
+    # LOCAL_MODEL_PREFERENCE). Name one explicitly with MIKEY_OLLAMA_MODEL to pin it.
     ollama_model: str = field(
-        default_factory=lambda: os.environ.get("MIKEY_OLLAMA_MODEL", "llama3.2")
+        default_factory=lambda: os.environ.get("MIKEY_OLLAMA_MODEL", "auto")
     )
     groq_model: str = field(
-        default_factory=lambda: os.environ.get("MIKEY_GROQ_MODEL", "llama-3.3-70b-versatile")
+        # Groq retires models without warning and answers a retired name with a
+        # 404, so this tracks a current one. Only ever used with MIKEY_ALLOW_CLOUD=1.
+        default_factory=lambda: os.environ.get("MIKEY_GROQ_MODEL", "openai/gpt-oss-120b")
     )
     # The other two free tiers. Both are far roomier than Groq's 100k tokens/day —
     # which is the whole reason they are here: one free tier is a single point of
@@ -71,7 +101,7 @@ class Config:
     )
     fallback_ollama_model: str = field(
         default_factory=lambda: os.environ.get(
-            "MIKEY_FALLBACK_MODEL", os.environ.get("MIKEY_OLLAMA_MODEL", "llama3.2")
+            "MIKEY_FALLBACK_MODEL", os.environ.get("MIKEY_OLLAMA_MODEL", "auto")
         )
     )
     # Per-brain localization (sovereignty S2): brain names served by the local

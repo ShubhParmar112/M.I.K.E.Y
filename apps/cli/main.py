@@ -336,7 +336,15 @@ def chat(
     health = httpx.get(f"{BASE}/v1/health", timeout=5.0).json()
     primary = health["provider"]
     fallback = health.get("fallback")
+    model = health.get("model") or ""
     provider_line = f"provider: [bold]{health['provider']}[/bold]"
+    if model:
+        provider_line += f" [dim]({model})[/dim]"
+    if health.get("keyless"):
+        # Worth a word on the banner: it is the difference between "my assistant"
+        # and "a rented one", and it is the reason nothing here can 404 on a model
+        # someone else decided to retire.
+        provider_line += " [green]· on-device, no API keys[/green]"
     if fallback:
         provider_line += f" [dim](+{fallback} fallback)[/dim]"
     local_brains = health.get("local_brains") or []
@@ -1269,6 +1277,13 @@ def nudges_cmd(
         )
 
 
+def _local_model_name() -> str:
+    """The local model that would actually serve, with "auto" already resolved."""
+    from core.models.ollama_adapter import resolve_model
+
+    return resolve_model(CONFIG.ollama_base_url, CONFIG.ollama_model)
+
+
 @app.command("providers")
 def providers_cmd() -> None:
     """Which models can answer, in what order, and what is missing.
@@ -1302,19 +1317,35 @@ def providers_cmd() -> None:
         "last resort" if CONFIG.local_fallback else "[dim]disabled[/dim]"
     )
     table.add_row(
-        f"ollama [dim]({CONFIG.fallback_ollama_model})[/dim]",
+        f"ollama [dim]({_local_model_name()})[/dim]",
         local_role,
-        "[green]local[/green]",
-        "free, offline, and much weaker — a safety net, not a plan",
+        "[green]no key needed[/green]",
+        "free, offline, private — the default, and the only one that cannot be "
+        "retired out from under you"
+        if CONFIG.provider == "ollama"
+        else "free, offline, weaker — a safety net, not a plan",
     )
     console.print(table)
 
     clouds = len(have)
     if clouds == 0:
-        console.print(
-            "[red]No cloud provider is configured[/red] — every answer comes from the local "
-            "3B model, which cannot reliably do multi-step reasoning. Add one free key above."
-        )
+        from core.config import cloud_enabled
+
+        if cloud_enabled():
+            console.print(
+                "[yellow]Cloud is allowed but no key is set[/yellow] — every answer comes from "
+                "the local model. Set one of the keys above, or leave it as it is: on-device "
+                "is the default for a reason."
+            )
+        else:
+            console.print(
+                "[green]Keyless.[/green] Every answer is produced on this machine by "
+                f"[bold]{CONFIG.provider}[/bold]; nothing is sent anywhere, and no API key is "
+                "read even if one is set in the environment. A bigger local model reasons "
+                "better: [bold]ollama pull qwen3:8b[/bold] and M.I.K.E.Y picks it up on the "
+                f"next start.\n"
+                "[dim]To borrow a cloud model anyway: set MIKEY_ALLOW_CLOUD=1 with a key.[/dim]"
+            )
     elif clouds == 1:
         missing = next(n for n, _ in CLOUD_PROVIDERS if n not in have and n != "anthropic")
         where, _note = PROVIDER_HELP[missing]
@@ -1504,7 +1535,7 @@ def doctor() -> None:
         )
     )
 
-    from core.config import available_cloud_providers
+    from core.config import available_cloud_providers, cloud_enabled
     from core.gateway.app import _make_fallbacks
 
     have = available_cloud_providers()
@@ -1512,7 +1543,10 @@ def doctor() -> None:
     # One cloud provider is the setup that silently degrades: when its daily
     # allowance goes, so does every good answer for the rest of the day.
     if len(have) == 0:
-        depth = "[red]no cloud provider — every answer comes from the local 3B model[/red]"
+        depth = (
+            "[green]keyless — every answer is produced on this machine; "
+            "no API key is read[/green]"
+        )
     elif len(have) == 1:
         depth = (
             f"[yellow]one cloud provider — when {have[0]} runs out of quota, the rest of "
@@ -1527,6 +1561,7 @@ def doctor() -> None:
             f"answer chain: {chain}\n"
             f"keys set: {', '.join(have) or '[yellow]none[/yellow]'}\n"
             f"cloud->local fallback: {'on' if CONFIG.local_fallback else 'off'}\n"
+            f"cloud allowed: {'yes (MIKEY_ALLOW_CLOUD=1)' if cloud_enabled() else 'no — any keys are ignored'}\n"
             f"{depth}",
             title="cloud models",
         )
@@ -1551,7 +1586,7 @@ def doctor() -> None:
         console.print(
             Panel(
                 f"reachable · {len(pulled)} model(s) pulled\n"
-                f"local-brain model ({CONFIG.ollama_model}): {mark(CONFIG.ollama_model)}\n"
+                f"local-brain model ({_local_model_name()}): {mark(_local_model_name())}\n"
                 f"embedding model ({CONFIG.embed_model}): {mark(CONFIG.embed_model)}",
                 title=f"local host (ollama @ {CONFIG.ollama_base_url})",
                 border_style="green",
@@ -1566,15 +1601,21 @@ def doctor() -> None:
     for b in BRAINS.values():
         is_local = b.name in CONFIG.local_brains or CONFIG.provider == "ollama"
         served = (
-            f"[green]local[/green] ({CONFIG.ollama_model})" if is_local
+            f"[green]local[/green] ({_local_model_name()})" if is_local
             else f"cloud ({CONFIG.provider})"
         )
-        if is_local and pulled is not None and not _model_pulled(pulled, CONFIG.ollama_model):
+        if is_local and pulled is not None and not _model_pulled(pulled, _local_model_name()):
             served += " [red](model missing)[/red]"
-        note = (
-            "light — fine to localize" if b.name in _LIGHT_BRAINS
-            else "reasoning — keep on cloud on a CPU box"
-        )
+        # The advice differs depending on whether cloud is even on the table.
+        # Telling a keyless install to "keep this on cloud" is advice it cannot
+        # take; what it CAN do is pull a bigger local model.
+        if b.name in _LIGHT_BRAINS:
+            note = "light — fine on a small model"
+        elif cloud_enabled():
+            note = "reasoning — keep on cloud on a CPU box"
+        else:
+            note = "reasoning — wants an 8B+ local model"
+
         table.add_row(b.name, b.capability, served, note)
     table.add_row("router", "route", "[green]local[/green] (heuristic)", "no model — always local")
     console.print(table)

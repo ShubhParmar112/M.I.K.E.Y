@@ -509,7 +509,9 @@ async def test_social_turn_uses_toolless_conversation_brain(env) -> None:
     assert status_brain == "conversation"
     assert finals == ["Anytime — catch you later, Shubh."]
     # the conversation brain's own (toolless) prompt was used, not the operator's
-    assert "casual conversation" in fake.systems[0]
+    # the distinguishing property of that prompt, rather than a turn of phrase in it:
+    # the conversation brain is the toolless one.
+    assert "NO tools in this mode" in fake.systems[0]
     # routing is recorded in the trace ("why did it go there?")
     route_spans = [s for s in traces.turn(turn_id) if s["kind"] == "route"]
     assert route_spans and route_spans[0]["payload"]["brain"] == "conversation"

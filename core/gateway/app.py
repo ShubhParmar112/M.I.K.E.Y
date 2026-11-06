@@ -359,6 +359,11 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
             },
             "ok": True,
             "provider": gateway.provider,
+            # The model actually serving, resolved: "auto" is meaningless to a
+            # person staring at a banner, and which local model answered is the
+            # single most useful thing to know when the answers feel off.
+            "model": str(getattr(gateway._adapter, "model", "")),
+            "keyless": not available_cloud_providers(),
             "fallback": gateway.fallback_provider,
             # Providers currently skipped because they said they were out of quota,
             # and when they may be tried again.

@@ -205,3 +205,35 @@ def test_a_social_turn_never_sticks_to_reasoning(router: Router, text: str) -> N
 def test_a_social_opener_that_is_also_a_follow_up_still_sticks(router: Router) -> None:
     """"ok" makes this look social, but it is plainly still about the problem."""
     assert router.route("ok so what's the answer then?", last_brain="reasoning").brain is REASONING
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "what's 1+1 ?",
+        "12 * 7",
+        "144 / 12 please",
+        "what is 100 - 37",
+        "(3+4)*2 =?",
+    ],
+)
+def test_bare_arithmetic_goes_to_the_toolless_brain(router: Router, text: str) -> None:
+    """A sum has no math vocabulary to match on, so it used to reach the full
+    operator — and a 3B local model with a shell in reach answered "what's 1+1 ?"
+    by proposing `python -c "print(1 + 1)"` and stopping for approval. Arithmetic
+    is the most self-contained problem there is; it needs no tools at all."""
+    assert router.route(text).brain is REASONING
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "remind me about the 11/06/2026 meeting",
+        "we shipped v3.11 on 2026-11-06",
+        "open the 2 files in src",
+    ],
+)
+def test_dates_and_versions_are_not_mistaken_for_sums(router: Router, text: str) -> None:
+    """The cost of over-matching is a real request landing on a brain holding no
+    tools, so `-` and `/` only count as operators when spaced like operators."""
+    assert router.route(text).brain is not REASONING

@@ -34,7 +34,7 @@ CLOUD_KEYS = ("ANTHROPIC_API_KEY", "GROQ_API_KEY", "CEREBRAS_API_KEY", "GEMINI_A
 @pytest.fixture
 def no_keys(monkeypatch: pytest.MonkeyPatch) -> None:
     """A machine with no provider keys, so a test says what it configures."""
-    for env in (*CLOUD_KEYS, "MIKEY_PROVIDER"):
+    for env in (*CLOUD_KEYS, "MIKEY_PROVIDER", "MIKEY_ALLOW_CLOUD"):
         monkeypatch.delenv(env, raising=False)
 
 
@@ -238,11 +238,31 @@ async def test_the_local_model_is_only_reached_when_every_cloud_is_out() -> None
 # --- the chain is built from whatever keys are present ------------------------
 
 
+def test_a_key_in_the_environment_is_ignored_unless_cloud_is_allowed(
+    no_keys: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The default M.I.K.E.Y: on-device, keyless, deterministic.
+
+    An exported GROQ_API_KEY used to silently make a cloud provider primary. That
+    is how a model Groq had quietly retired (llama-3.3-70b-versatile) turned every
+    turn into a 404 on a machine with a working local model sitting idle. A key
+    being present is not consent to use it."""
+    from core.gateway.app import _make_fallbacks
+
+    monkeypatch.setenv("GROQ_API_KEY", "x")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "y")
+    config = Config()
+
+    assert config.provider == "ollama"
+    assert _make_fallbacks(config) == []
+
+
 def test_a_single_key_gives_a_cloud_primary_and_a_local_net(
     no_keys: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from core.gateway.app import _make_fallbacks
 
+    monkeypatch.setenv("MIKEY_ALLOW_CLOUD", "1")
     monkeypatch.setenv("GROQ_API_KEY", "x")
     config = Config()
 
@@ -257,6 +277,7 @@ def test_every_extra_key_becomes_a_link_before_the_local_model(
     primary running out and the 3B model."""
     from core.gateway.app import _make_fallbacks
 
+    monkeypatch.setenv("MIKEY_ALLOW_CLOUD", "1")
     monkeypatch.setenv("GROQ_API_KEY", "x")
     monkeypatch.setenv("CEREBRAS_API_KEY", "y")
     monkeypatch.setenv("GEMINI_API_KEY", "z")
@@ -271,6 +292,7 @@ def test_a_named_provider_wins_and_is_not_duplicated_in_the_chain(
 ) -> None:
     from core.gateway.app import _make_fallbacks
 
+    monkeypatch.setenv("MIKEY_ALLOW_CLOUD", "1")
     monkeypatch.setenv("GROQ_API_KEY", "x")
     monkeypatch.setenv("GEMINI_API_KEY", "z")
     monkeypatch.setenv("MIKEY_PROVIDER", "gemini")
@@ -278,6 +300,63 @@ def test_a_named_provider_wins_and_is_not_duplicated_in_the_chain(
 
     assert config.provider == "gemini"
     assert [a.name for a in _make_fallbacks(config)] == ["groq", "ollama"]
+
+
+async def test_a_retired_model_falls_back_instead_of_killing_the_turn() -> None:
+    """Groq answers a decommissioned model name with a 404, forever.
+
+    This was lived through: `llama-3.3-70b-versatile` was retired, and because a
+    404 fell through to `raise_for_status()` every single turn died with
+    "Client error '404 Not Found'" while a perfectly good local model sat idle.
+    A 404 is permanent for this configuration but not for the turn — so it is a
+    ModelUnavailable, the chain moves on, and the person gets an answer."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404,
+            json={
+                "error": {
+                    "message": "The model `llama-3.3-70b-versatile` does not exist "
+                    "or you do not have access to it.",
+                    "code": "model_not_found",
+                }
+            },
+        )
+
+    adapter = CerebrasAdapter(
+        "retired-model", api_key="k", transport=httpx.MockTransport(handler)
+    )
+
+    with pytest.raises(ModelUnavailable) as caught:
+        await adapter.complete("sys", [ChatMessage(role="user", text="hi")], [])
+
+    assert "does not exist" in caught.value.reason
+    # permanent for today: do not spend a round-trip on it again every turn
+    assert caught.value.daily is True
+
+
+async def test_a_retired_primary_is_answered_by_the_local_model() -> None:
+    """The whole point of the above, end to end through the gateway."""
+
+    def dead(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"error": {"message": "model not found"}})
+
+    class Local:
+        name = "ollama"
+        local = True
+
+        async def complete(self, system: str, messages: Any, tools: Any) -> ModelResponse:
+            return ModelResponse(text="Already handled, sir.", tool_calls=[])
+
+    gateway = ModelGateway(
+        CerebrasAdapter("retired", api_key="k", transport=httpx.MockTransport(dead)),
+        fallback=Local(),
+    )
+
+    resp = await gateway.complete("sys", [ChatMessage(role="user", text="hi")], [])
+
+    assert resp.text == "Already handled, sir."
+    assert gateway.last_provider == "ollama"
 
 
 # --- the gauge knows each free tier is metered differently --------------------

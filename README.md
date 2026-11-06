@@ -24,28 +24,54 @@ This repository contains a working **Gen 1–3 core** — append-only event log,
 
 ```powershell
 uv sync                      # install
-uv run pytest                # verify (442 passing)
+uv run pytest                # verify (486 passing)
 
-# pick a model provider — and ideally more than one (see below):
-$env:GROQ_API_KEY = "gsk_..."               # cloud, free: fastest, ~100k tokens/day
-$env:CEREBRAS_API_KEY = "csk-..."           # cloud, free: ~1M tokens/day
-$env:GEMINI_API_KEY = "AIza..."             # cloud, free: metered in requests/day
-$env:ANTHROPIC_API_KEY = "sk-ant-..."       # cloud, paid: the strongest of them
-# install Ollama + `ollama pull llama3.2`   # local / private / offline
+# the only prerequisite: a local model. No account, no key, no network.
+#   1. install Ollama      https://ollama.com/download
+#   2. ollama pull qwen3:8b        (or llama3.2 on a smaller machine)
 
-uv run mikey providers       # who can answer, in what order, and what's missing
-uv run mikey doctor          # check providers, local models, brain routing, integrity
+uv run mikey providers       # who can answer, and on what terms
+uv run mikey doctor          # check the local model, brain routing, integrity
 uv run mikey chat            # interactive chat with approval cards + trace
 uv run mikey hud             # the same, full-screen, with the state panel (--extra tui)
 ```
 
-**Configure more than one.** A single free tier is a single point of failure with
-a silent failure mode: its daily allowance runs out mid-evening, every remaining
-answer is served by the 3B local model, and nothing announces it except the
-answers getting worse. Every key you add is an independent daily allowance —
-M.I.K.E.Y walks the chain (`groq → cerebras → gemini → ollama`), and a provider
-that reports it is out for the day is set aside rather than asked again on every
-call. The local model goes back to being what it should be: the offline net.
+**M.I.K.E.Y is keyless.** Every answer is produced by a model running on your own
+machine; nothing is sent anywhere, and no API key is read *even if one is set in
+your environment*. That last clause is deliberate. An exported `GROQ_API_KEY`
+used to silently promote a cloud provider to primary — which is how a model Groq
+had quietly retired (`llama-3.3-70b-versatile`) turned every single turn into
+
+```
+error: model call failed: Client error '404 Not Found'
+```
+
+on a machine with a perfectly good local model sitting idle. An assistant whose
+existence depends on somebody else's deprecation schedule is not your assistant.
+
+Which local model you pull is the one quality dial that matters. `llama3.2` (3B)
+is the floor: it holds the persona and does arithmetic, but it reaches for tools
+it does not need. `qwen3:8b` reasons visibly better and still fits in 16 GB. Pull
+whichever you like — with `MIKEY_OLLAMA_MODEL` unset, M.I.K.E.Y picks the best
+one you have installed at startup.
+
+### Borrowing a cloud model anyway (optional)
+
+Cloud providers are still wired up; they are simply off. Turning them on is two
+variables, and it is opt-in every time:
+
+```powershell
+$env:MIKEY_ALLOW_CLOUD = "1"
+$env:GROQ_API_KEY = "gsk_..."               # free, fastest, smallest daily allowance
+$env:CEREBRAS_API_KEY = "csk-..."           # free, ~1M tokens/day
+$env:GEMINI_API_KEY = "AIza..."             # free, metered in requests/day
+$env:ANTHROPIC_API_KEY = "sk-ant-..."       # paid, the strongest of them
+```
+
+With cloud allowed, M.I.K.E.Y walks the chain (`groq → cerebras → gemini →
+ollama`): a provider that is rate-limited, out of quota for the day, or serving a
+model that no longer exists drops out and the next link answers. A 404 for a
+retired model is now a fallback, not a dead turn.
 
 After `uv sync`, run any command as `uv run mikey <command>` (or `mikey <command>` with the venv active). Run `mikey doctor` anytime to see your effective setup.
 
