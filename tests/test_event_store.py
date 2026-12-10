@@ -36,7 +36,8 @@ def test_migration_upgrades_older_schema_in_place(tmp_path) -> None:
         conn.execute("DROP TABLE memory_fts")
         conn.execute("DROP TABLE tombstones")
         conn.execute("DROP TABLE memory_vectors")
-        conn.execute("DELETE FROM schema_version WHERE version IN (2, 3)")
+        conn.execute("DROP TABLE graph_mentions")
+        conn.execute("DELETE FROM schema_version WHERE version > 1")
     db.close()
     upgraded = Database(path)
     # the later-generation tables are recreated by re-running migrations
@@ -46,7 +47,7 @@ def test_migration_upgrades_older_schema_in_place(tmp_path) -> None:
         r["version"]
         for r in upgraded.conn.execute("SELECT version FROM schema_version ORDER BY version")
     ]
-    assert versions == [1, 2, 3]
+    assert versions == [1, 2, 3, 4]
 
 
 def test_recent_without_filter_returns_all_types(db: Database) -> None:

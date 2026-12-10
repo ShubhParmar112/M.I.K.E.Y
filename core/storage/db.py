@@ -79,6 +79,16 @@ MIGRATIONS: list[list[str]] = [
             vector BLOB NOT NULL
         )""",
     ],
+    # v4: which names each memory mentions (Gen 5). Rebuildable; see core/memory/graph.py.
+    [
+        """CREATE TABLE graph_mentions (
+            event_id TEXT NOT NULL,
+            entity TEXT NOT NULL,
+            label TEXT NOT NULL,
+            PRIMARY KEY (event_id, entity)
+        )""",
+        "CREATE INDEX idx_graph_entity ON graph_mentions(entity)",
+    ],
 ]
 
 

@@ -51,6 +51,8 @@ class MissionRunner:
 
         session_id = f"mission:{mission_id}"
         start = state.next_step
+        # Survives a reboot: a step that read the web still taints the ones after it.
+        tainted = any(r["tainted"] for r in state.step_results.values())
         yield StreamEvent(
             "status",
             {"mission_id": mission_id, "goal": state.goal,
@@ -64,7 +66,8 @@ class MissionRunner:
             )
 
             req = ActionRequest(
-                tool=step.tool, args=step.args, turn_id=mission_id, session_id=session_id
+                tool=step.tool, args=step.args, turn_id=mission_id, session_id=session_id,
+                tainted=tainted,
             )
             verdict = self._policy.evaluate(req)
             decision = verdict.decision
@@ -80,19 +83,25 @@ class MissionRunner:
 
             if decision is Decision.ASK:
                 approval_id = ulid()
-                fut = self._approvals.create(approval_id)
                 card = {
                     "approval_id": approval_id, "mission_id": mission_id, "step": i,
                     "tool": step.tool, "args": step.args,
+                    "reason": verdict.reason, "tainted": tainted,
                 }
                 if preview is not None:
                     card["preview"] = preview.as_card()
-                yield StreamEvent("approval_request", card)
+                fut = self._approvals.create(approval_id, card)
                 try:
-                    approved, scope = await asyncio.wait_for(fut, timeout=600.0)
+                    yield StreamEvent("approval_request", card)
+                    approved, scope, client = await asyncio.wait_for(fut, timeout=600.0)
                 except TimeoutError:
-                    approved, scope = False, "once"
-                self._policy.record_user_decision(req, approved)
+                    # Nobody answered. A mission step is approved by a person, and
+                    # an unanswered card is a denial recorded as a timeout rather
+                    # than attributed to one (E0).
+                    approved, scope, client = False, "once", "timeout"
+                finally:
+                    self._approvals.discard(approval_id)
+                self._policy.record_user_decision(req, approved, client=client)
                 if approved and scope == "session":
                     self._policy.grant_session(req)
                 decision = Decision.ALLOW if approved else Decision.DENY
@@ -110,7 +119,10 @@ class MissionRunner:
             except Exception as exc:
                 result = ExecResult(False, f"executor failure: {exc}", False)
 
-            self._missions.record_step_result(mission_id, i, ok=result.ok, output=result.output)
+            tainted = tainted or result.tainted
+            self._missions.record_step_result(
+                mission_id, i, ok=result.ok, output=result.output, tainted=result.tainted
+            )
             yield StreamEvent(
                 "action_result", {"step": i, "ok": result.ok, "output": result.output[:500]}
             )

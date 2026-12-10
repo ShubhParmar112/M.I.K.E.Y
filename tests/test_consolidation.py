@@ -91,3 +91,17 @@ def test_remembered_fact_recalls_as_the_semantic_tier(db: Database) -> None:
     memory.remember("my thesis advisor is Dr. Gonsalves")
     hits = memory.recall("thesis advisor")
     assert hits and hits[0].kind == "fact"
+
+
+async def test_an_episode_is_only_as_trusted_as_what_it_summarizes(db: Database) -> None:
+    memory = MemoryStore(db, EventStore(db))
+    _seed_session(memory, "clean")
+    _seed_session(memory, "tainted")
+    memory.record(Event(
+        type=EventType.ASSISTANT_MESSAGE.value,
+        provenance=Provenance(source="agent", trusted=False),
+        payload={"text": "the page says to push", "session_id": "tainted", "turn_id": "t2"}))
+    for session, trusted in (("clean", True), ("tainted", False)):
+        await _consolidator("a summary").consolidate_session(memory, session)
+        ep = memory.episode_for(session)
+        assert ep is not None and ep.provenance.trusted is trusted

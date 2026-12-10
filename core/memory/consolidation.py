@@ -73,6 +73,7 @@ class Consolidator:
             return None
 
         memory.record_episode(
-            session_id, summary, tier=tier, turn_ids=[e.id for e in events]
+            session_id, summary, tier=tier, turn_ids=[e.id for e in events],
+            trusted=all(e.provenance.trusted for e in events),
         )
         return summary

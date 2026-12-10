@@ -67,6 +67,25 @@ def _detect_provider() -> str:
 class Config:
     home: Path = field(default_factory=_default_home)
     port: int = field(default_factory=lambda: int(os.environ.get("MIKEY_PORT", "43110")))
+    # --- gateway exposure (E0, docs/06 §3) ---
+    # Which interface the gateway listens on. This default *was* the entire
+    # security model: nothing but local processes could reach the gateway, so no
+    # endpoint needed a credential. Binding anywhere else makes
+    # POST /v1/approvals/{id} reachable from the network — and that endpoint
+    # approves destructive actions — so the bearer token in core/gateway/auth.py
+    # is mandatory either way, and binding wide prints a warning naming the
+    # interface. Default unchanged; a phone needs "0.0.0.0" or a Tailscale address.
+    bind: str = field(default_factory=lambda: os.environ.get("MIKEY_BIND", "127.0.0.1"))
+    # Extra browser origins allowed to call the gateway, comma-separated. Loopback
+    # is always allowed (auth.default_origins); a native client sends no Origin
+    # header and is governed by the token alone.
+    extra_origins: tuple[str, ...] = field(
+        default_factory=lambda: tuple(
+            o.strip()
+            for o in os.environ.get("MIKEY_ALLOWED_ORIGINS", "").split(",")
+            if o.strip()
+        )
+    )
     provider: str = field(default_factory=lambda: os.environ.get("MIKEY_PROVIDER", _detect_provider()))
     anthropic_model: str = field(
         default_factory=lambda: os.environ.get("MIKEY_MODEL", "claude-sonnet-5")
@@ -78,6 +97,13 @@ class Config:
     # LOCAL_MODEL_PREFERENCE). Name one explicitly with MIKEY_OLLAMA_MODEL to pin it.
     ollama_model: str = field(
         default_factory=lambda: os.environ.get("MIKEY_OLLAMA_MODEL", "auto")
+    )
+    # The local model's context window, in tokens. The system prompt and native tools
+    # take ~3,300; a full history, memories, the plugin budget, one tool result and
+    # the reply bring a busy turn to ~12k. Costs ~1 GB more RAM than 4096 did, so lower
+    # it on a small machine.
+    ollama_num_ctx: int = field(
+        default_factory=lambda: int(os.environ.get("MIKEY_OLLAMA_CTX", "12288"))
     )
     groq_model: str = field(
         # Groq retires models without warning and answers a retired name with a
@@ -164,6 +190,21 @@ class Config:
     daily_token_cap: int = field(
         default_factory=lambda: int(os.environ.get("MIKEY_DAILY_TOKEN_CAP", "0"))
     )
+    # --- MCP plugins (E1, ADR-002) ---
+    # Ceiling on ALL resident tool schemas, native and plugin, in tokens. This is
+    # a recurring cost, not a one-off: every schema is re-sent on every model call
+    # of every step of every turn. The 12 native tools alone are ~1,575 tokens —
+    # about 65% of a turn's input — so the headroom here is what plugins share,
+    # and adding the twentieth plugin shrinks the other nineteen rather than
+    # quietly blowing the budget. `mikey mcp tools` prints the arithmetic.
+    #
+    # It is also a quality dial, not only a cost one: tool-selection accuracy
+    # falls as option count rises, and an 8B local model handed 200 schemas picks
+    # wrong. Raise it if you run a large-context cloud model and have measured
+    # that routing still holds (`mikey reasoning-eval`).
+    tool_schema_budget: int = field(
+        default_factory=lambda: int(os.environ.get("MIKEY_TOOL_SCHEMA_BUDGET", "4000"))
+    )
     # --- proactivity (Gen 4) ---
     # Whether M.I.K.E.Y may notice things and say them without being asked. The
     # watching itself costs no model call — it reads the log — so the interval is
@@ -184,14 +225,89 @@ class Config:
         default_factory=lambda: os.environ.get("MIKEY_VOICE", "local").lower()
     )
     voice_name: str = field(default_factory=lambda: os.environ.get("MIKEY_VOICE_NAME", ""))
-    # Speech recognition always runs on-device. tiny.en answers in well under a
-    # second on this CPU; base.en is more accurate and roughly twice the wait.
-    stt_model: str = field(default_factory=lambda: os.environ.get("MIKEY_STT_MODEL", "tiny.en"))
+    # Speech recognition always runs on-device. Measured on this CPU over the same
+    # seven clips (English and Hindi), int8:
+    #   tiny.en  0.35s/utterance  English only, and it mishears — "what's a neural
+    #                             network" came back as "what's in neural network",
+    #                             "good night" as "good light"
+    #   base     1.40s            WORSE at English than tiny.en, and it writes Hindi
+    #                             in Urdu script. Not a useful middle step.
+    #   small    2.3s pinned / 4.3s auto-detect — the first model that hears both
+    #                             languages properly. This is the default because
+    #                             being misheard costs a whole turn.
+    stt_model: str = field(default_factory=lambda: os.environ.get("MIKEY_STT_MODEL", "small"))
+    # Which language it listens for. Pinned to English by default, which is a
+    # change made from evidence rather than taste.
+    #
+    # "auto" asks Whisper to pick from ninety-nine languages per utterance. On a
+    # clip a second long that is close to guessing, and a wrong guess is not a
+    # worse transcript — it is the wrong script. Measured over one live session
+    # on this machine's microphone, ordinary English came back as "மாதானி",
+    # "¡Vuelo!", "오우" and "੊ੀ Kurz ੋੈ diseases", and the wake word sat there
+    # looking broken. Detection is also a separate pass over the audio: ~2.3s
+    # pinned against ~4.3s detected (see WhisperTranscriber's table).
+    #
+    # So: faster AND more reliable, at the cost of hearing Hindi. Set
+    # MIKEY_STT_LANG=hi to listen in Hindi instead, or =auto for the old
+    # behaviour — core/voice/listen.py now constrains any detection to the
+    # languages M.I.K.E.Y actually speaks, so "auto" is no longer the hazard it
+    # was. Bilingual speech still works; it just has to be asked for.
+    stt_language: str = field(
+        default_factory=lambda: os.environ.get("MIKEY_STT_LANG", "en").lower()
+    )
+    # The language M.I.K.E.Y writes in, always — the screen stays in one language
+    # even when the conversation is spoken in another. Speech follows the speaker.
+    written_language: str = field(
+        default_factory=lambda: os.environ.get("MIKEY_WRITTEN_LANG", "en").lower()
+    )
+    # --- wake word ---
+    # Whether `mikey voice` waits to be called by name before treating what it
+    # hears as a turn. Off by default: a deliberate `mikey voice` session is a
+    # conversation you started, and making you say the name every time would be
+    # friction for nothing. On (`--wake`, or MIKEY_WAKE=1) is what makes it safe to
+    # leave running in a room, because everything not addressed to it is dropped.
+    wake_word: bool = field(
+        default_factory=lambda: os.environ.get("MIKEY_WAKE", "0") not in ("0", "", "false", "no")
+    )
+    # Override the name it answers to. Empty keeps the built-in family, which
+    # tolerates the spellings Whisper actually produces for "Mikey" (Mickey, Mika,
+    # Mike...). A custom phrase is matched literally and gets no such tolerance.
+    wake_phrase: str = field(default_factory=lambda: os.environ.get("MIKEY_WAKE_PHRASE", ""))
+    # How long it keeps answering after being called, so follow-ups don't each need
+    # the name. Measured from the last thing you said, not from waking.
+    wake_timeout_s: float = field(
+        default_factory=lambda: float(os.environ.get("MIKEY_WAKE_TIMEOUT", "45"))
+    )
+    # How long a spoken session waits at an approval card before denying it. Only
+    # voice uses this: at a keyboard, waiting forever is right. Hands-free it is
+    # not, because the loop cannot hear anything while it waits — an unanswered
+    # card stops M.I.K.E.Y listening at all, which from across the room looks
+    # exactly like it has crashed. A denial you can retry is the better failure.
+    voice_approval_timeout_s: float = field(
+        default_factory=lambda: float(os.environ.get("MIKEY_VOICE_APPROVAL_TIMEOUT", "60"))
+    )
     device_id: str = field(default_factory=lambda: os.environ.get("MIKEY_DEVICE", "dev_desktop_1"))
 
     @property
     def db_path(self) -> Path:
         return self.home / "mikey.db"
+
+    @property
+    def token_path(self) -> Path:
+        """Where the gateway's bearer token lives. Beside the log, not in it: the
+        event log is exportable and syncable, and a credential must be neither."""
+        return self.home / "gateway.token"
+
+    @property
+    def bound_wide(self) -> bool:
+        """Whether the gateway is reachable from anywhere but this machine."""
+        return self.bind not in ("127.0.0.1", "localhost", "::1", "[::1]")
+
+    def browser_origins(self) -> tuple[str, ...]:
+        """Origins a browser may call from: loopback, plus anything configured."""
+        from core.gateway.auth import default_origins
+
+        return default_origins(self.port) + self.extra_origins
 
     @property
     def workspace(self) -> Path:

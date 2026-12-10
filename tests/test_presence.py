@@ -268,7 +268,10 @@ def test_the_missions_endpoint_reports_failed_ones_too(  # noqa: ANN001
 
     from core.gateway.app import create_app
 
-    with TestClient(create_app(config)) as client:
+    app = create_app(config)
+    from core.gateway.auth import read_token
+
+    with TestClient(app, headers={"Authorization": f"Bearer {read_token(config)}"}) as client:
         body = client.get("/v1/missions").json()
 
     by_id = {m["id"]: m for m in body["missions"]}

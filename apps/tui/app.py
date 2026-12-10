@@ -26,7 +26,17 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Footer, Header, Input, Label, RichLog, Static
 
-from apps.surface import BASE, approval_body, get, send_approval, served_tag, stream_turn
+from apps import surface as _surface
+from apps.surface import (
+    BASE,
+    TOO_LATE,
+    answer_marks,
+    approval_body,
+    get,
+    send_approval,
+    served_tag,
+    stream_turn,
+)
 from core.presence.hud import BROKEN, DEGRADED, Hud, build_hud
 
 if TYPE_CHECKING:
@@ -252,7 +262,7 @@ class MikeyHud(App[None]):
         rather than one per surface.
         """
         try:
-            with httpx.Client(timeout=None) as client:
+            with _surface.client(timeout=None, client_name="hud") as client:
                 for ev in stream_turn(client, self._session, user_input):
                     self._render(client, ev)
         except httpx.HTTPError as exc:
@@ -281,9 +291,11 @@ class MikeyHud(App[None]):
             self._write(f"[dim]→ {ev['tool']} {args}[/dim]{served_tag(ev, self._primary)}")
         elif kind == "approval_request":
             approved, scope = self.call_from_thread(self._ask_approval, ev)
-            send_approval(client, ev["approval_id"], approved, scope)
+            counted = send_approval(client, ev["approval_id"], approved, scope)
             self._write(
-                f"[green]approved ({scope})[/green]" if approved else "[red]denied[/red]"
+                TOO_LATE if counted is False
+                else f"[green]approved ({scope})[/green]" if approved
+                else "[red]denied[/red]"
             )
         elif kind == "action_result":
             mark = "[green]ok[/green]" if ev["ok"] else "[red]failed[/red]"
@@ -292,6 +304,8 @@ class MikeyHud(App[None]):
             # Who answered is HUD state, not just a subtitle: it stays on the panel
             # after this reply scrolls away.
             self._served_by = ev.get("served_by") or self._served_by
+            for mark in answer_marks(ev):
+                self._write(mark)
             self._write(
                 Panel(
                     ev["text"],
@@ -358,7 +372,7 @@ class MikeyHud(App[None]):
     def _deliver(self, nudge_id: str) -> None:
         """Close a nudge only after it has actually been put in front of someone."""
         try:
-            httpx.post(
+            _surface.rpost(
                 f"{BASE}/v1/nudges/{nudge_id}",
                 json={"outcome": "shown", "how": "hud"},
                 timeout=5.0,

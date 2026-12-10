@@ -85,3 +85,63 @@ async def test_model_not_pulled_becomes_unavailable() -> None:
         await adapter.complete("sys", [ChatMessage(role="user", text="hi")], [])
     assert "not pulled" in ei.value.reason
     assert "ollama pull llama3.2" in ei.value.reason
+
+
+async def test_the_context_window_is_set_explicitly() -> None:
+    """Left unset, Ollama uses 4096 tokens and silently drops older messages."""
+    captured: dict[str, Any] = {}
+    adapter = OllamaAdapter(
+        "http://localhost:11434", "llama3.2", num_ctx=9000,
+        transport=_mock({"message": {"content": "hi"}}, captured),
+    )
+    await adapter.complete("sys", [ChatMessage(role="user", text="hi")], [])
+    assert captured["body"]["options"]["num_ctx"] == 9000
+
+
+async def _answer_with(*replies: httpx.Response) -> tuple[Any, list[dict[str, Any]]]:
+    queue, bodies = list(replies), []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return queue.pop(0)
+
+    adapter = OllamaAdapter("http://localhost:11434", "llama3.2",
+                            transport=httpx.MockTransport(handler))
+    return await adapter.complete("sys", [ChatMessage(role="user", text="hi")], TOOLS), bodies
+
+
+LOOP = "the answer is not correct " * 30
+
+
+async def test_a_looping_local_reply_is_resampled_without_tools() -> None:
+    resp, bodies = await _answer_with(
+        httpx.Response(200, json={"message": {"content": LOOP}}),
+        httpx.Response(200, json={"message": {"content": "It is 7."}}),
+    )
+    assert resp.text == "It is 7."
+    assert len(bodies) == 2 and "tools" not in bodies[1]
+    assert bodies[1]["options"]["repeat_penalty"] > bodies[0]["options"]["repeat_penalty"]
+    assert bodies[1]["options"]["num_ctx"] == bodies[0]["options"]["num_ctx"]  # no model reload
+    assert any("re-sampled" in n for n in resp.notes)
+
+
+async def test_a_failed_resample_keeps_the_first_reply() -> None:
+    resp, _ = await _answer_with(
+        httpx.Response(200, json={"message": {"content": LOOP}}), httpx.Response(500)
+    )
+    assert resp.text == LOOP
+
+
+async def test_a_local_restart_after_the_answer_is_trimmed() -> None:
+    answer = (
+        "Call the smaller number x, so the larger is 2x + 1. They sum to 106, which gives "
+        "3x + 1 = 106. Subtracting one from both sides leaves 3x = 105, and dividing by "
+        "three gives x = 35. The larger is then 71. The numbers are 35 and 71."
+    )
+    resp, bodies = await _answer_with(
+        httpx.Response(
+            200, json={"message": {"content": f"{answer}\n\nLet's try another approach. Try 3."}}
+        ),
+    )
+    assert resp.text == answer
+    assert len(bodies) == 1

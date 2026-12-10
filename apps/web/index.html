@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0b0c0e" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#fbfbfa" media="(prefers-color-scheme: light)">
+  <title>Mikey</title>
+  <link rel="icon" href="/app/icon.svg" type="image/svg+xml">
+  <link rel="manifest" href="/app/manifest.webmanifest">
+  <link rel="stylesheet" href="/app/style.css">
+  <script type="module" src="/app/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main-content">Skip to content</a>
+
+  <nav id="nav" aria-label="Main">
+    <p class="name">Mikey</p>
+    <a href="#chat">Chat</a>
+    <a href="#approvals">Approvals <span id="count" class="count" hidden></span></a>
+    <a href="#memory">Memory</a>
+    <a href="#traces">Traces</a>
+    <a href="#status">Status</a>
+  </nav>
+
+  <main id="main-content" tabindex="-1">
+    <p id="notice" class="notice" role="status" hidden></p>
+
+    <section id="chat" aria-labelledby="chat-h" hidden>
+      <header class="bar">
+        <h1 id="chat-h">Chat</h1>
+        <button id="new-chat" type="button">New conversation</button>
+      </header>
+      <div id="log" role="log" aria-label="Conversation">
+        <p id="log-empty" class="muted">Ask something, or tell Mikey what to do. Anything risky waits for your approval.</p>
+      </div>
+      <form id="composer">
+        <label for="input" class="sr">Message</label>
+        <textarea id="input" rows="1" placeholder="Message Mikey" autocomplete="off"></textarea>
+        <button id="send" type="submit" class="primary">Send</button>
+      </form>
+    </section>
+
+    <section id="approvals" aria-labelledby="approvals-h" hidden>
+      <header class="bar"><h1 id="approvals-h">Approvals</h1></header>
+      <p id="approvals-empty" class="muted">Nothing is waiting for you.</p>
+      <div id="approval-list"></div>
+    </section>
+
+    <section id="memory" aria-labelledby="memory-h" hidden>
+      <header class="bar"><h1 id="memory-h">Memory</h1></header>
+      <form id="recall">
+        <label for="q" class="sr">Search memory</label>
+        <input id="q" type="search" placeholder="Search memory" autocomplete="off">
+        <button type="submit">Search</button>
+      </form>
+      <div id="hits" aria-live="polite"></div>
+      <h2>Names that come up together</h2>
+      <div id="graph" aria-live="polite"></div>
+    </section>
+
+    <section id="traces" aria-labelledby="traces-h" hidden>
+      <header class="bar"><h1 id="traces-h">Traces</h1></header>
+      <p class="muted">Every step behind a reply, newest first.</p>
+      <div id="trace-list"></div>
+    </section>
+
+    <section id="status" aria-labelledby="status-h" hidden>
+      <header class="bar"><h1 id="status-h">Status</h1></header>
+      <div id="status-body"></div>
+    </section>
+
+    <section id="pair" aria-labelledby="pair-h" hidden>
+      <h1 id="pair-h">Pair this device</h1>
+      <p>This device has no access, or its access was revoked. On your computer, run:</p>
+      <pre>mikey pair phone</pre>
+      <p>Then open the link it prints on this device, or paste it here.</p>
+      <form id="pair-form">
+        <label for="link">Pairing link</label>
+        <input id="link" type="password" autocomplete="off">
+        <button type="submit" class="primary">Pair</button>
+      </form>
+    </section>
+  </main>
+  <p id="announce" class="sr" aria-live="polite"></p>
+</body>
+</html>

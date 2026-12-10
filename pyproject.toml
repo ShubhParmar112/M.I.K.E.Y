@@ -12,6 +12,9 @@ dependencies = [
     "rich>=13.7",
     "pydantic>=2.8",
     "pymupdf>=1.28.0",
+    # `mikey pair` only — pure Python, no image libraries pulled in, and the
+    # command degrades to printing the URL if it is ever missing.
+    "qrcode>=8.2",
 ]
 
 [project.optional-dependencies]
@@ -29,7 +32,13 @@ voice = [
     "sounddevice>=0.4",
     "soundfile>=0.12",
     "numpy>=1.26",
-    "edge-tts>=6.1",
+    # NOT a feature floor. Microsoft's synthesis endpoint signs requests with a
+    # `Sec-MS-GEC` token and now rejects version 1 of it outright: every release
+    # below 7.3.0 sends v1, gets a 403 on every single render, and falls through
+    # to the robotic local voice while looking configured. 7.3.0 added v2 support,
+    # 7.3.1 fixed its date parsing on a non-English locale. Anything older is not
+    # "an older version", it is a voice that cannot speak.
+    "edge-tts>=7.3.1",
     # The upper bounds are not caution, they are three wheels that do not run on
     # this machine, found by running them: ctranslate2 4.8.1 segfaults the moment a
     # model is loaded (any compute type, any forced ISA), 4.7.0 ships a broken ROCm

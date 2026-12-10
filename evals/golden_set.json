@@ -1,22 +1,22 @@
 {
-  "_comment": "Personal retrieval golden set (Gen 2 exit criterion). Seed set — grow toward 50 real cases as you use M.I.K.E.Y. Each case: query + `relevant` doc ids that should be retrieved ([] = negative, nothing should surface). The harness ingests `corpus` into a throwaway index and scores recall.",
+  "_comment": "Retrieval golden set (Gen 2 exit criterion: 50 cases). Each case: query + `relevant` doc ids ([] = nothing should surface). The harness ingests `corpus` into a throwaway index and scores recall. Cases 15-50 were written by Claude from this project's own docs plus invented notes, before the harness was run on them; replace them with real misses from daily use.",
   "corpus": [
-    {
-      "id": "mmp",
-      "text": "The Middle Man's Path: An Innovative Approach to Transportation Logistics. Authors: Shubh Parmar and Sheetal Gonsalves, NMIMS University Mumbai, presented at the 2025 IEEE ICSIT conference. The paper proposes a new method called The Middle Man's Path (MMP) for finding the initial solution to a transportation problem in operations research. MMP produces the same solution as VAM (Vogel's Approximation Method) while keeping steps as simple as the Northwest Corner Method. Existing initial-solution methods it compares against include NWCM, LCM, VAM, RM, CM, Heuristic Method 1, Heuristic Method 2, and RAM. The aim is cost-efficiency in supply chain management and moving goods from source to destination."
-    },
-    {
-      "id": "provider",
-      "text": "M.I.K.E.Y runs cloud inference on Groq using the llama-3.3-70b-versatile model, with a local Ollama llama3.2 model as an offline fallback selected by the Model Gateway when Groq is rate-limited."
-    },
-    {
-      "id": "roadmap",
-      "text": "M.I.K.E.Y follows a ten-generation roadmap. Generation 1 is the trustworthy core with an event log, policy engine, and sandboxed executor. Generation 2 is memory that deserves the name, adding ingestion, provenance, and verified forgetting. Generation 10, the JARVIS threshold, is bounded autonomy where standing delegations run within earned policy envelopes."
-    },
-    {
-      "id": "cooking",
-      "text": "Classic chocolate lava cake recipe: melt butter with dark chocolate, whisk in eggs and sugar, fold in flour, pour into ramekins, and bake in a hot oven for twelve minutes until the edges set while the center stays molten."
-    }
+    {"id": "mmp", "text": "The Middle Man's Path: An Innovative Approach to Transportation Logistics. Authors: Shubh Parmar and Sheetal Gonsalves, NMIMS University Mumbai, presented at the 2025 IEEE ICSIT conference. The paper proposes a new method called The Middle Man's Path (MMP) for finding the initial solution to a transportation problem in operations research. MMP produces the same solution as VAM (Vogel's Approximation Method) while keeping steps as simple as the Northwest Corner Method. Existing initial-solution methods it compares against include NWCM, LCM, VAM, RM, CM, Heuristic Method 1, Heuristic Method 2, and RAM. The aim is cost-efficiency in supply chain management and moving goods from source to destination."},
+    {"id": "provider", "text": "M.I.K.E.Y runs cloud inference on Groq using the llama-3.3-70b-versatile model, with a local Ollama llama3.2 model as an offline fallback selected by the Model Gateway when Groq is rate-limited."},
+    {"id": "roadmap", "text": "M.I.K.E.Y follows a ten-generation roadmap. Generation 1 is the trustworthy core with an event log, policy engine, and sandboxed executor. Generation 2 is memory that deserves the name, adding ingestion, provenance, and verified forgetting. Generation 10, the JARVIS threshold, is bounded autonomy where standing delegations run within earned policy envelopes."},
+    {"id": "cooking", "text": "Classic chocolate lava cake recipe: melt butter with dark chocolate, whisk in eggs and sugar, fold in flour, pour into ramekins, and bake in a hot oven for twelve minutes until the edges set while the center stays molten."},
+    {"id": "policy", "text": "The policy engine decides every side effect: allow, ask or deny. Anything proposed after untrusted content has entered a conversation must be approved by a person, even if it would normally run on its own. Decisions are written to a hash-chained audit trail."},
+    {"id": "backup", "text": "Backups are taken with mikey backup, which copies the database and writes a manifest with a checksum. Restoring verifies the checksum first. Run a restore drill every quarter."},
+    {"id": "wake", "text": "The assistant answers to the name Mikey in voice mode and keeps listening for forty-five seconds after it was last spoken to. Speech recognition runs on the laptop, so no audio leaves the machine."},
+    {"id": "plugins", "text": "Third-party plugins speak the Model Context Protocol. Their descriptions share a budget of four thousand tokens, and a plugin runs with the same rights as the logged-in user."},
+    {"id": "spend", "text": "The monthly budget for paid inference is ten dollars. When it is used up, requests are served by the local model instead of stopping."},
+    {"id": "tailscale", "text": "To reach the desktop from a phone outside the house, both devices join the same Tailscale network. No port is opened on the home router."},
+    {"id": "thesis", "text": "Thesis meeting notes: the supervisor wants the literature review cut from forty pages to twenty-five and a clearer statement of the research gap. Next draft is due on the first Monday of March."},
+    {"id": "dentist", "text": "Dentist appointment on 14 January at 10:30 at the clinic on Hill Road. Bring the old X-rays."},
+    {"id": "lease", "text": "Flat lease: rent is due on the fifth of each month, the deposit equals two months of rent, and either side must give sixty days of notice before moving out."},
+    {"id": "router", "text": "Home router: the admin page is at 192.168.1.1 and the guest network switches off at midnight. Reboot it by holding the rear button for ten seconds."},
+    {"id": "bike", "text": "Bicycle service: chain replaced and brakes adjusted in October. Tyre pressure should be 60 psi in front and 65 psi at the back."},
+    {"id": "trip", "text": "Goa trip plan: overnight train on Friday, guesthouse near Palolem beach for three nights, scooter rental on arrival, and back on Tuesday morning."}
   ],
   "cases": [
     {"id": "mmp_author", "query": "who is the main author of the middle man's path paper", "relevant": ["mmp"]},
@@ -32,6 +32,42 @@
     {"id": "neg_bio", "query": "photosynthesis chlorophyll sunlight reaction", "relevant": []},
     {"id": "neg_sport", "query": "cricket batsman umpire wicket", "relevant": []},
     {"id": "neg_stopwords", "query": "how do I do this in the", "relevant": []},
-    {"id": "neg_stopwords2", "query": "what is that on the one we do", "relevant": []}
+    {"id": "neg_stopwords2", "query": "what is that on the one we do", "relevant": []},
+    {"id": "policy_taint", "query": "when does an action need my approval after reading a web page", "relevant": ["policy"]},
+    {"id": "policy_audit", "query": "where are decisions recorded in the audit trail", "relevant": ["policy"]},
+    {"id": "policy_verdicts", "query": "what can the policy engine decide", "relevant": ["policy"]},
+    {"id": "backup_how", "query": "how do I take a backup", "relevant": ["backup"]},
+    {"id": "backup_check", "query": "does restoring verify the checksum", "relevant": ["backup"]},
+    {"id": "backup_drill", "query": "how often should I run a restore drill", "relevant": ["backup"]},
+    {"id": "wake_name", "query": "what name does it answer to in voice mode", "relevant": ["wake"]},
+    {"id": "wake_privacy", "query": "does my speech get sent to the internet", "relevant": ["wake"]},
+    {"id": "wake_window", "query": "how long does it keep listening after I speak", "relevant": ["wake"]},
+    {"id": "plugin_budget", "query": "how many tokens can plugin descriptions use", "relevant": ["plugins"]},
+    {"id": "plugin_rights", "query": "what rights does a third-party plugin run with", "relevant": ["plugins"]},
+    {"id": "spend_limit", "query": "what is my monthly budget for inference", "relevant": ["spend"]},
+    {"id": "spend_after", "query": "what happens when the money runs out", "relevant": ["spend"]},
+    {"id": "phone_reach", "query": "how do I connect from my phone when I am outside", "relevant": ["tailscale"]},
+    {"id": "phone_port", "query": "do I need to open a port on the router", "relevant": ["tailscale"]},
+    {"id": "thesis_len", "query": "how long should the literature review be", "relevant": ["thesis"]},
+    {"id": "thesis_due", "query": "when is the next thesis draft due", "relevant": ["thesis"]},
+    {"id": "thesis_feedback", "query": "what did my supervisor ask me to change", "relevant": ["thesis"]},
+    {"id": "dentist_when", "query": "when is my dentist appointment", "relevant": ["dentist"]},
+    {"id": "dentist_bring", "query": "what should I bring to the clinic", "relevant": ["dentist"]},
+    {"id": "teeth", "query": "when am I getting my teeth checked", "relevant": ["dentist"]},
+    {"id": "lease_notice", "query": "how much notice before moving out", "relevant": ["lease"]},
+    {"id": "lease_rent", "query": "what day do I pay the landlord", "relevant": ["lease"]},
+    {"id": "lease_deposit", "query": "how big is the deposit on the flat", "relevant": ["lease"]},
+    {"id": "router_admin", "query": "address of the router admin page", "relevant": ["router"]},
+    {"id": "router_reset", "query": "how do I restart the wifi box", "relevant": ["router"]},
+    {"id": "bike_pressure", "query": "what tyre pressure for the bicycle", "relevant": ["bike"]},
+    {"id": "bike_chain", "query": "when was the chain replaced", "relevant": ["bike"]},
+    {"id": "trip_stay", "query": "where are we staying in goa", "relevant": ["trip"]},
+    {"id": "trip_back", "query": "which day do we get back from the trip", "relevant": ["trip"]},
+    {"id": "neg_visa", "query": "passport visa renewal embassy", "relevant": []},
+    {"id": "neg_guitar", "query": "guitar chords strumming pattern", "relevant": []},
+    {"id": "neg_chess", "query": "sicilian defence opening chess", "relevant": []},
+    {"id": "neg_vet", "query": "puppy vaccination schedule veterinarian", "relevant": []},
+    {"id": "neg_tax", "query": "income tax refund filing", "relevant": []},
+    {"id": "neg_stopwords3", "query": "where did they go and who was that", "relevant": []}
   ]
 }

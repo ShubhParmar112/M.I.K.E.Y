@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import Any, AsyncIterator
 
@@ -23,6 +23,8 @@ from core.memory.store import MemoryStore
 from core.models.arithmetic import arithmetic_errors
 from core.models.degeneration import unsupported_answer
 from core.models.gateway import ChatMessage, ModelGateway, RoutingMeta
+from core.mcp.collapse import is_mcp_tool
+from core.mcp.manager import MCPManager, resolve_server
 from core.orchestrator.brains import Router
 from core.orchestrator.critic import Critic
 from core.orchestrator.tiering import classify_tier
@@ -30,6 +32,11 @@ from core.policy.engine import ActionRequest, Decision, PolicyEngine
 from core.policy.preview import PREVIEWABLE, Preview, Previewer
 from core.reach.projects import ProjectRegistry
 from core.trace.store import TraceStore
+from core.voice.language import (
+    bilingual_instruction,
+    split_reply,
+    spoken_turn_instruction,
+)
 
 MAX_STEPS = 12  # hard stop against runaway loops (review M8's tiny Gen 1 cousin)
 # How long the previous turn's brain still informs routing. Long enough to cover a
@@ -97,21 +104,42 @@ class StreamEvent:
 
 
 class ApprovalRegistry:
-    """Pending approval futures, resolved by the gateway's /v1/approvals endpoint."""
+    """Pending approval futures, resolved by the gateway's /v1/approvals endpoint.
+
+    A resolution carries *who* resolved it — the authenticated client's label —
+    because once the gateway can be reached from a phone, "approved" without an
+    actor is indistinguishable from "approved by whatever else is on the network"
+    (E0, docs/06 §2.3). It ends up in the audit chain's actor column.
+    """
 
     def __init__(self) -> None:
-        self._pending: dict[str, asyncio.Future[tuple[bool, str]]] = {}
+        self._pending: dict[str, asyncio.Future[tuple[bool, str, str]]] = {}
+        self._cards: dict[str, dict[str, Any]] = {}
 
-    def create(self, approval_id: str) -> asyncio.Future[tuple[bool, str]]:
-        fut: asyncio.Future[tuple[bool, str]] = asyncio.get_event_loop().create_future()
+    def create(
+        self, approval_id: str, card: dict[str, Any] | None = None
+    ) -> asyncio.Future[tuple[bool, str, str]]:
+        fut: asyncio.Future[tuple[bool, str, str]] = asyncio.get_event_loop().create_future()
         self._pending[approval_id] = fut
+        self._cards[approval_id] = {**(card or {}), "created": now().isoformat()}
         return fut
 
-    def resolve(self, approval_id: str, approved: bool, scope: str) -> bool:
+    def pending(self) -> list[dict[str, Any]]:
+        """Cards still waiting, oldest first, for a surface that did not start the turn."""
+        return [self._cards[i] for i, fut in self._pending.items() if not fut.done()]
+
+    def discard(self, approval_id: str) -> None:
+        """Withdraw a card whose turn is over, so nobody can answer a dead question."""
+        self._pending.pop(approval_id, None)
+        self._cards.pop(approval_id, None)
+
+    def resolve(
+        self, approval_id: str, approved: bool, scope: str, client: str = "unknown"
+    ) -> bool:
         fut = self._pending.pop(approval_id, None)
         if fut is None or fut.done():
             return False
-        fut.set_result((approved, scope))
+        fut.set_result((approved, scope, client))
         return True
 
 
@@ -127,6 +155,7 @@ class Orchestrator:
         approvals: ApprovalRegistry,
         critic: Critic | None = None,
         projects: ProjectRegistry | None = None,
+        mcp: MCPManager | None = None,
     ) -> None:
         self._config = config
         self._memory = memory
@@ -146,12 +175,17 @@ class Orchestrator:
         # registry every reach tool refuses, which is the right default for a
         # caller that never opted in (tests, one-off tooling).
         self._projects = projects
+        # Installed MCP plugins. None means none — a caller that never opted in
+        # (tests, one-off tooling) gets the native toolset exactly as before.
+        self._mcp = mcp
         self._previewer = Previewer(executor, memory, projects)
         self._assembler = ContextAssembler(
             memory.events, memory, config.context_budget_chars
         )
 
-    async def run_turn(self, session_id: str, user_input: str) -> AsyncIterator[StreamEvent]:
+    async def run_turn(
+        self, session_id: str, user_input: str, *, spoken_language: str = ""
+    ) -> AsyncIterator[StreamEvent]:
         turn_id = ulid()
         # Route first (S1): pick which brain handles this turn. A social sign-off
         # goes to the toolless conversation brain — which structurally cannot fire
@@ -165,18 +199,31 @@ class Orchestrator:
         # on-device by the gateway and excluded from cloud training. The tier tags
         # every event of this turn, so the log itself carries the sensitivity.
         tier = classify_tier(user_input) if self._config.tier_classify else Tier.T1
-        yield StreamEvent(
-            "status",
-            {"turn_id": turn_id, "provider": self._gateway.provider,
-             "brain": brain.name, "tier": tier.value},
-        )
-
         # Assemble BEFORE recording the new user message, or it would appear in
         # the history AND as the final message (duplicated context). The brain's
         # own prompt is the base; memories are injected onto it either way.
         ctx = self._assembler.assemble(
             user_input, session_id=session_id, base_system=brain.system_prompt
         )
+        # "Repeat that" is not private, but what it repeats can be.
+        if ctx.private:
+            tier = Tier.T0
+        yield StreamEvent(
+            "status",
+            {"turn_id": turn_id, "provider": self._gateway.provider,
+             "brain": brain.name, "tier": tier.value},
+        )
+        # A spoken turn is answered differently from a typed one: short enough to
+        # listen to, and — when it was spoken in another language — with a spoken
+        # rendering produced in the SAME call. A second call to translate would
+        # double the cost of every bilingual turn, and the daily token allowance
+        # is the binding constraint on this machine.
+        written_language = self._config.written_language
+        if spoken_language:
+            extra = spoken_turn_instruction() + bilingual_instruction(
+                spoken_language, written_language
+            )
+            ctx = replace(ctx, system=ctx.system + extra)
         self._memory.record(
             Event(
                 type=EventType.USER_MESSAGE.value,
@@ -194,6 +241,7 @@ class Orchestrator:
             {
                 "included_events": ctx.included_events,
                 "history_messages": len(ctx.messages) - 1,
+                "history_tainted": ctx.history_tainted,
                 "memories": [
                     {"id": h.event_id, "source": h.source, "trusted": h.trusted,
                      "rank": h.rank}
@@ -211,14 +259,20 @@ class Orchestrator:
             parent_id=root,
         )
 
-        brain_tools = brain.tools
+        # Plugins are brought in line with the registry once per turn, which is
+        # what makes `mikey mcp disable` take effect without a restart.
+        if self._mcp is not None:
+            await self._mcp.sync()
+        brain_tools = self._tools_for(brain)
+        allowed_names = self._allowed_names(brain)
         # The classified tier (not the brain's default) drives routing: a T0 turn
         # is served locally regardless of which brain handles it.
         meta = RoutingMeta(tier=tier, capability=brain.capability)
         messages = ctx.messages
-        # Once untrusted content enters — via retrieved memories or fetched data —
+        # Once untrusted content enters — via retrieved memories, fetched data, or an
+        # earlier reply in this conversation that was itself written from either —
         # later actions are tainted and auto-allows escalate to asking the user.
-        tainted_turn = any(not h.trusted for h in ctx.memory_hits)
+        tainted_turn = ctx.history_tainted or any(not h.trusted for h in ctx.memory_hits)
         denied_signatures: set[str] = set()  # user-denied actions this turn
         auto_denies = 0
 
@@ -251,12 +305,19 @@ class Orchestrator:
                     brain=brain, question=user_input, answer=resp.text, system=ctx.system,
                     messages=messages, meta=meta, turn_id=turn_id, root=root, tier=tier,
                 )
+                # The spoken rendering is stripped here rather than at the surface
+                # so it never enters the log — otherwise every bilingual turn would
+                # carry both languages into the next turn's history, paying for the
+                # translation again on every subsequent call.
+                text, spoken = split_reply(text)
                 self._memory.record(
                     Event(
                         type=EventType.ASSISTANT_MESSAGE.value,
                         device=self._config.device_id,
                         tier=tier,
-                        provenance=Provenance(source="agent", trusted=True),
+                        # A reply written from untrusted content can carry its
+                        # instructions, so it is no more trusted than they were.
+                        provenance=Provenance(source="agent", trusted=not tainted_turn),
                         payload={
                             "text": text, "session_id": session_id,
                             "turn_id": turn_id, "brain": brain.name,
@@ -265,10 +326,15 @@ class Orchestrator:
                 )
                 yield StreamEvent(
                     "final",
-                    {"text": text, "turn_id": turn_id,
-                     "served_by": self._gateway.last_provider,
+                    {"text": text, "turn_id": turn_id, "tainted": tainted_turn,
+                     "tier": tier.value, "served_by": self._gateway.last_provider,
                      "quota_exhausted": self._gateway.last_fallback_daily,
                      "fallback_reason": self._gateway.last_fallback_reason,
+                     # Echoed as REQUESTED, not as produced: the surface needs to
+                     # know a spoken rendering was asked for and did not arrive,
+                     # so it can fall back deliberately instead of by accident.
+                     "spoken": spoken,
+                     "spoken_language": spoken_language,
                      **verification},
                 )
                 return
@@ -289,7 +355,7 @@ class Orchestrator:
                 # memory_forget — only the memory brain holds it). This backstops the
                 # gateway only sending the brain's tools, against a model that invents
                 # a call anyway.
-                if tc.name not in brain.tool_names:
+                if tc.name not in allowed_names:
                     result_text = (
                         f"'{tc.name}' is not available to the {brain.name} brain. "
                         "Do not call it; continue without that tool."
@@ -351,6 +417,12 @@ class Orchestrator:
                     turn_id=turn_id,
                     session_id=session_id,
                     tainted=tainted_turn,
+                    # Resolved here because the model-facing name flattens
+                    # punctuation (`mcp_my_server`) and cannot be reversed to the
+                    # registry's spelling without a lookup.
+                    mcp_server=(
+                        resolve_server(self._mcp, tc.name) if is_mcp_tool(tc.name) else ""
+                    ),
                 )
                 verdict = self._policy.evaluate(req)
                 span = self._traces.span(
@@ -387,9 +459,9 @@ class Orchestrator:
 
                 if decision is Decision.ASK:
                     approval_id = ulid()
-                    fut = self._approvals.create(approval_id)
                     card: dict[str, Any] = {
                         "approval_id": approval_id,
+                        "tainted": tainted_turn,
                         "tool": tc.name,
                         "args": tc.arguments,
                         "reason": verdict.reason,
@@ -415,12 +487,18 @@ class Orchestrator:
                             {"tool": tc.name, "sound": assessment.sound, "note": assessment.note},
                             parent_id=span,
                         )
-                    yield StreamEvent("approval_request", card)
+                    fut = self._approvals.create(approval_id, card)
                     try:
-                        approved, scope = await asyncio.wait_for(fut, timeout=600.0)
+                        yield StreamEvent("approval_request", card)
+                        approved, scope, client = await asyncio.wait_for(fut, timeout=600.0)
                     except TimeoutError:
-                        approved, scope = False, "once"
-                    self._policy.record_user_decision(req, approved)
+                        # Nobody answered. That is a denial, and it is recorded as
+                        # one by "timeout" rather than attributed to a person who
+                        # was not there.
+                        approved, scope, client = False, "once", "timeout"
+                    finally:
+                        self._approvals.discard(approval_id)
+                    self._policy.record_user_decision(req, approved, client=client)
                     if approved and scope == "session":
                         self._policy.grant_session(req)
                     if not approved:
@@ -428,7 +506,7 @@ class Orchestrator:
                     self._traces.span(
                         turn_id,
                         "approval",
-                        {"approved": approved, "scope": scope},
+                        {"approved": approved, "scope": scope, "client": client},
                         parent_id=span,
                     )
                     decision = Decision.ALLOW if approved else Decision.DENY
@@ -441,7 +519,14 @@ class Orchestrator:
                     ok = False
                 else:
                     try:
-                        if tc.name in INPROCESS_TOOLS:
+                        if is_mcp_tool(tc.name) and self._mcp is not None:
+                            # The third dispatch path, beside in-process tools and
+                            # the executor. Its results are tainted by
+                            # construction — there is no branch through the
+                            # manager that returns otherwise.
+                            outcome = await self._mcp.call(tc.name, tc.arguments)
+                            result = ExecResult(outcome.ok, outcome.output, outcome.tainted)
+                        elif tc.name in INPROCESS_TOOLS:
                             result = self._call_inprocess_tool(
                                 tc.name, tc.arguments, tainted_turn, turn_id, tier
                             )
@@ -453,6 +538,9 @@ class Orchestrator:
                         result = ExecResult(False, f"executor failure: {exc}", False)
                     ok = result.ok
                     result_text = result.output
+                    if result.private and tier is not Tier.T0:
+                        tier = Tier.T0
+                        meta = replace(meta, tier=tier)
                     if result.tainted:
                         tainted_turn = True
                         result_text = (
@@ -669,6 +757,27 @@ class Orchestrator:
             },
         )
 
+    # --- which tools a brain gets ------------------------------------------
+    #
+    # Plugins go to the operator brain and nowhere else. Not a style choice: the
+    # reasoning brain holds no tools *because* the failure it fixes is a tool
+    # call standing in for a derivation, and the conversation brain holds none so
+    # it structurally cannot touch memory or the executor. Handing either a web
+    # search would undo the thing it exists for, in one line.
+
+    def _plugin_brain(self, brain: Any) -> bool:
+        return brain.name == "operator"
+
+    def _tools_for(self, brain: Any) -> list[dict[str, Any]]:
+        if self._mcp is None or not self._plugin_brain(brain):
+            return brain.tools
+        return [*brain.tools, *self._mcp.schemas()]
+
+    def _allowed_names(self, brain: Any) -> frozenset[str]:
+        if self._mcp is None or not self._plugin_brain(brain):
+            return brain.tool_names
+        return brain.tool_names | self._mcp.tool_names()
+
     def _last_brain(self, session_id: str) -> str | None:
         """Which brain handled the most recent turn of this session, if any.
 
@@ -715,7 +824,9 @@ class Orchestrator:
             for h in hits:
                 any_untrusted = any_untrusted or not h.trusted
                 lines.append(f"[{annotate(h)}] {h.text[:MEMORY_SNIPPET_CHARS]}")
-            return ExecResult(True, "\n".join(lines), any_untrusted)
+            return ExecResult(
+                True, "\n".join(lines), any_untrusted, private=any(h.private for h in hits)
+            )
 
         if name == "memory_remember":
             text = str(args.get("text", "")).strip()
@@ -762,7 +873,7 @@ class Orchestrator:
                     "memory_forget for that. Never forget or delete a memory unless the user "
                     "explicitly asks you to."
                 )
-            return ExecResult(True, msg, False)
+            return ExecResult(True, msg, False, private=any(h.private for h in result.grounding))
 
         if name == "memory_forget":
             event_id = str(args.get("event_id", "")).strip()

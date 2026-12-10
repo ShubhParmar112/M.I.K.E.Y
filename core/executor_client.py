@@ -25,6 +25,7 @@ class ExecResult:
     ok: bool
     output: str
     tainted: bool
+    private: bool = False  # carries Tier-0 memories, so the turn must stay on-device
 
 
 class ExecutorClient:

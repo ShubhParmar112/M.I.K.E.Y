@@ -74,12 +74,14 @@ class MissionStore:
         assert state is not None
         return state
 
-    def record_step_result(self, mission_id: str, step: int, ok: bool, output: str) -> None:
+    def record_step_result(
+        self, mission_id: str, step: int, ok: bool, output: str, tainted: bool = False
+    ) -> None:
         self._events.append(
             Event(
                 type=EventType.MISSION_STEP_RESULT.value,
                 device=self._device,
-                provenance=Provenance(source="agent", trusted=True),
+                provenance=Provenance(source="agent", trusted=not tainted),
                 payload={"mission_id": mission_id, "step": step, "ok": ok, "output": output[:4000]},
             )
         )
@@ -96,6 +98,7 @@ class MissionStore:
                 results[int(ev.payload["step"])] = {
                     "ok": bool(ev.payload["ok"]),
                     "output": ev.payload.get("output", ""),
+                    "tainted": not ev.provenance.trusted,
                 }
         if created is None:
             return None

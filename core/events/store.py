@@ -33,9 +33,11 @@ class EventStore:
             )
         return event
 
-    def recent(self, types: list[str] | None = None, limit: int = 50) -> list[Event]:
+    def recent(
+        self, types: list[str] | None = None, limit: int = 50, *, include_forgotten: bool = False
+    ) -> list[Event]:
         """Most recent non-tombstoned events, oldest-first for direct use as history."""
-        not_dead = "id NOT IN (SELECT event_id FROM tombstones)"
+        not_dead = "1" if include_forgotten else "id NOT IN (SELECT event_id FROM tombstones)"
         if types:
             marks = ",".join("?" * len(types))
             rows = self._db.conn.execute(

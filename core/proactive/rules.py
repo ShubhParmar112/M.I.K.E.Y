@@ -22,6 +22,11 @@ STALLED_AFTER = timedelta(hours=6)
 # Enough recent turns on the local model to mean "this is the situation now"
 # rather than "one request happened to spill over".
 LOCAL_STREAK = 3
+# Refused gateway requests that mean "something is trying" rather than "a surface
+# started before the token existed". One is a typo; this many is a pattern.
+AUTH_FAILURE_BURST = 3
+# How far back the sentinel counts those refusals.
+AUTH_WINDOW = timedelta(hours=6)
 
 
 @dataclass
@@ -46,6 +51,11 @@ class World:
     budget_usd: float = 0.0
     missions: list[MissionGlance] = field(default_factory=list)
     audit_ok: bool = True
+    # Rejected gateway requests in the recent window, and how many distinct peers
+    # they came from (E0). Counted, not just logged: the point of recording them
+    # is that someone finds out.
+    auth_failures: int = 0
+    auth_failure_peers: tuple[str, ...] = ()
     # How many of the last few turns were served by a local model, and how many
     # turns that was out of.
     recent_local_turns: int = 0
@@ -166,8 +176,40 @@ def integrity_broken(world: World) -> Nudge | None:
     )
 
 
+def gateway_probed(world: World) -> Nudge | None:
+    """Something tried the gateway without the token.
+
+    Worth saying because the gateway is only reachable off this machine when it
+    was deliberately bound that way, so a rejected request is either a device of
+    yours with a stale token or something on the network trying the door — and
+    both are things you would rather hear about than discover. One failure is a
+    typo or a surface that started before the token existed; a burst is not.
+    """
+    if world.auth_failures < AUTH_FAILURE_BURST:
+        return None
+    peers = ", ".join(world.auth_failure_peers[:3]) or "unknown"
+    more = (
+        f" (+{len(world.auth_failure_peers) - 3} more)"
+        if len(world.auth_failure_peers) > 3 else ""
+    )
+    return new_nudge(
+        "gateway",
+        f"{world.auth_failures} requests were refused for a bad or missing gateway "
+        f"token, from {peers}{more}.",
+        detail=(
+            "If that was a device of yours, re-pair it with `mikey pair`. If it was "
+            "not, delete ~/.mikey/gateway.token to revoke every device, and consider "
+            "whether the gateway needs to be on your network at all "
+            "(`mikey doctor` shows how it is bound). `mikey events` has the attempts."
+        ),
+        urgency=Urgency.HIGH,
+        dedup_key=f"gateway:probed:{world.day_key}:{world.auth_failures // AUTH_FAILURE_BURST}",
+    )
+
+
 RULES = (
     integrity_broken,
+    gateway_probed,
     quota_pressure,
     serving_locally,
     stalled_mission,

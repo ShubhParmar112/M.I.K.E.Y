@@ -307,7 +307,10 @@ def test_a_nudge_can_be_closed_over_http(tmp_path, monkeypatch: pytest.MonkeyPat
 
     from core.gateway.app import create_app
 
-    with TestClient(create_app(config)) as client:
+    app = create_app(config)
+    from core.gateway.auth import read_token
+
+    with TestClient(app, headers={"Authorization": f"Bearer {read_token(config)}"}) as client:
         listed = client.get("/v1/nudges").json()
         assert [n["text"] for n in listed["nudges"]] == ["allowance nearly gone"]
 
@@ -331,7 +334,10 @@ def test_reading_the_queue_does_not_consume_it(tmp_path, monkeypatch: pytest.Mon
 
     from core.gateway.app import create_app
 
-    with TestClient(create_app(config)) as client:
+    app = create_app(config)
+    from core.gateway.auth import read_token
+
+    with TestClient(app, headers={"Authorization": f"Bearer {read_token(config)}"}) as client:
         for _ in range(3):
             assert len(client.get("/v1/nudges").json()["nudges"]) == 1
 
@@ -444,3 +450,61 @@ def test_an_open_mission_shows_up_in_the_brief(events: EventStore) -> None:
     brief = compose(events, nudges=[], missions_open=len(missions.active()))
 
     assert brief.missions_open == 1
+
+
+# --- someone trying the gateway (E0) -----------------------------------------
+
+
+def test_one_refused_request_is_not_worth_mentioning() -> None:
+    """A surface that started before the token existed produces exactly this, and
+    nagging about it would teach the person to ignore the warning that matters."""
+    assert evaluate(_world(auth_failures=1)) == []
+
+
+def test_a_burst_of_refused_requests_is_worth_interrupting_for() -> None:
+    """The gateway is only reachable off this machine when it was deliberately
+    bound that way, so repeated refusals are either a device of yours with a
+    stale token or something on the network trying the door."""
+    nudges = evaluate(_world(auth_failures=7, auth_failure_peers=("192.168.1.50",)))
+    assert [n.kind for n in nudges] == ["gateway"]
+    assert "192.168.1.50" in nudges[0].text
+    assert nudges[0].urgency == Urgency.HIGH
+
+
+def test_the_gateway_warning_names_only_the_first_few_peers() -> None:
+    peers = tuple(f"10.0.0.{i}" for i in range(6))
+    nudge = evaluate(_world(auth_failures=20, auth_failure_peers=peers))[0]
+    assert "10.0.0.0" in nudge.text
+    assert "+3 more" in nudge.text
+
+
+def test_refusals_are_counted_from_the_log_including_coalesced_ones(
+    events: EventStore,
+) -> None:
+    """The gateway throttles how often it writes a failure, so each event carries
+    the number of attempts it stands for — a watcher that counted rows would
+    under-report a flood by exactly the amount that makes it a flood."""
+    from core.config import Config
+    from core.cost.governor import CostGovernor
+    from core.events.schema import Event, EventType, Provenance
+    from core.missions.store import MissionStore
+
+    for attempts in (1, 12):
+        events.append(
+            Event(
+                type=EventType.AUTH_FAILURE.value,
+                provenance=Provenance(source="gateway"),
+                payload={"attempts": attempts, "peer": "192.168.1.50", "reason": "bad token"},
+            )
+        )
+    config = Config()
+    sentinel = Sentinel(
+        config,
+        events,
+        NudgeStore(events, config.device_id),
+        CostGovernor(events, 0.0, config.device_id, 0),
+        MissionStore(events, config.device_id),
+    )
+    world = sentinel.observe()
+    assert world.auth_failures == 13
+    assert world.auth_failure_peers == ("192.168.1.50",)

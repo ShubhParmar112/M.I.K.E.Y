@@ -1,29 +1,54 @@
 """Session Gateway — the only API surface. Every client (CLI today; TUI, web,
 mobile later) speaks these endpoints and nothing else (architecture 02 §12).
 
-Binds to localhost only in Gen 1.
+Binds to localhost by default, and requires a bearer token however it is bound
+(E0, docs/06 §3) — the interface it listens on used to *be* the security model,
+which stopped working the moment a phone needed to reach it. See
+`core/gateway/auth.py` for why that matters more than it sounds.
 """
 
 from __future__ import annotations
 
 import subprocess
+import threading
+import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from core.config import CONFIG, Config, available_cloud_providers
+from core.gateway.auth import (
+    CLIENT_HEADER,
+    PUBLIC_PATHS,
+    PUBLIC_PREFIX,
+    FailureThrottle,
+    client_label,
+    ensure_token,
+    origin_allowed,
+    parse_bearer,
+    redact_health,
+    same_origin,
+    token_ok,
+)
+from core.gateway.devices import DeviceRegistry
 from core.cost.governor import CostGovernor
-from core.events.schema import EventType
+from core.events.schema import Event, EventType, Provenance
 from core.events.store import EventStore
 from core.executor_client import ExecutorClient
 from core.ingest.files import FileIngestor
 from core.memory.store import MemoryStore
 from core.models.fake_adapter import FakeAdapter
 from core.models.gateway import ModelAdapter, ModelGateway
+from core.mcp.manager import MCPManager
+from core.mcp.registry import ServerRegistry
+from core.missions.runner import MissionRunner
 from core.missions.store import MissionStore
+from core.orchestrator.tools import TOOLS
 from core.orchestrator.critic import Critic
 from core.orchestrator.loop import ApprovalRegistry, Orchestrator, stream_event_json
 from core.policy.engine import PolicyEngine
@@ -32,6 +57,21 @@ from core.proactive.watch import Sentinel
 from core.reach.projects import ProjectRegistry
 from core.storage.db import Database
 from core.trace.store import TraceStore
+
+
+WEB_DIR = Path(__file__).resolve().parents[2] / "apps" / "web"
+#: The page shows text other people wrote, next to a token that can approve actions.
+#: Nothing but our own files may run in it, and nothing may be sent anywhere else.
+WEB_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
+        "connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; "
+        "frame-ancestors 'none'"
+    ),
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-cache",
+}
 
 
 def _make_adapter(config: Config, provider: str | None = None) -> ModelAdapter:
@@ -75,6 +115,7 @@ def _make_adapter(config: Config, provider: str | None = None) -> ModelAdapter:
             config.ollama_model,
             temperature=config.temperature,
             num_predict=config.max_output_tokens,
+            num_ctx=config.ollama_num_ctx,
         )
     return FakeAdapter()
 
@@ -108,6 +149,7 @@ def _make_fallbacks(config: Config) -> list[ModelAdapter]:
                 config.fallback_ollama_model,
                 temperature=config.temperature,
                 num_predict=config.max_output_tokens,
+                num_ctx=config.ollama_num_ctx,
             )
         )
     return chain
@@ -128,6 +170,7 @@ def _make_routes(config: Config) -> dict[str, ModelAdapter]:
         config.ollama_model,
         temperature=config.temperature,
         num_predict=config.max_output_tokens,
+        num_ctx=config.ollama_num_ctx,
     )
     routes: dict[str, ModelAdapter] = {}
     for name in config.local_brains:
@@ -180,6 +223,11 @@ def build_id() -> str:
 class TurnRequest(BaseModel):
     session_id: str = "default"
     input: str
+    #: The language this turn was SPOKEN in, when a voice surface heard it. The
+    #: written answer stays in the configured written language either way; this
+    #: only asks for a spoken rendering alongside it. Empty = typed, or spoken in
+    #: the written language, so there is nothing extra to produce.
+    spoken_language: str = ""
 
 
 class ApprovalDecision(BaseModel):
@@ -187,10 +235,23 @@ class ApprovalDecision(BaseModel):
     scope: str = "once"  # "once" | "session"
 
 
+class IngestRequest(BaseModel):
+    path: str
+
+
+class RecallRequest(BaseModel):
+    q: str
+    k: int = 6
+
+
+class ForgetRequest(BaseModel):
+    event_id: str
+    reason: str = "user request"
+
+
 class NudgeDecision(BaseModel):
-    # Module level, like the model above and unlike the request bodies declared
-    # inside create_app: this file uses `from __future__ import annotations`, so a
-    # handler's annotations are strings resolved against module globals. A model
+    # Every request body here is declared at module level: this file uses
+    # `from __future__ import annotations`, so a handler's annotations are strings resolved against module globals. A model
     # defined in a local scope is invisible there, and FastAPI silently falls back
     # to reading the parameter off the query string — which is how the first live
     # POST to this endpoint failed with "field required".
@@ -210,7 +271,15 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
     memory = MemoryStore(db, events, embedder)
     ingestor = FileIngestor(memory, config.device_id)
     traces = TraceStore(db)
-    policy = PolicyEngine(db)
+    # Plugins (E1). The manager is also the policy engine's source of plugin
+    # verdicts — the dependency points from plugins towards policy, never back.
+    mcp_registry = ServerRegistry(events, config.device_id)
+    mcp = MCPManager(
+        mcp_registry,
+        token_budget=config.tool_schema_budget,
+        native_tools=TOOLS,
+    )
+    policy = PolicyEngine(db, mcp=mcp)
     approvals = ApprovalRegistry()
     executor = ExecutorClient(config.workspace)
     # A caller-supplied adapter (tests) runs solo; the real server gets the
@@ -220,7 +289,7 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
     projects = ProjectRegistry(events, config.device_id)
     orch = Orchestrator(
         config, memory, traces, policy, gateway, executor, approvals,
-        critic=Critic(gateway), projects=projects,
+        critic=Critic(gateway), projects=projects, mcp=mcp,
     )
 
     # Proactivity (Gen 4): the gateway is the only thing that is always running, so
@@ -235,17 +304,119 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
     app.state.policy = policy
     build = build_id()
 
+    # --- access control (E0) -------------------------------------------------
+    token, token_created = ensure_token(config)
+    devices = DeviceRegistry(events, config.device_id)
+    ingest_lock = threading.Lock()
+    origins = config.browser_origins()
+    throttle = FailureThrottle()
+    if token_created:
+        events.append(
+            Event(
+                type=EventType.AUTH_TOKEN_CREATED.value,
+                device=config.device_id,
+                provenance=Provenance(source="gateway"),
+                payload={"path": str(config.token_path)},
+            )
+        )
+
+    def _record_failure(request: Request, reason: str) -> None:
+        """Write a rejected request to the log — throttled, because the log is the
+        source of truth and a tight loop of bad requests must not be able to fill
+        it. A flood reads as one event saying "47 attempts", not as 47 events."""
+        peer = request.client.host if request.client else "?"
+        attempts = throttle.record(peer, time.monotonic())
+        if attempts is None:
+            return
+        try:
+            events.append(
+                Event(
+                    type=EventType.AUTH_FAILURE.value,
+                    device=config.device_id,
+                    provenance=Provenance(source="gateway"),
+                    payload={
+                        "reason": reason,
+                        "path": request.url.path,
+                        "peer": peer,
+                        "origin": request.headers.get("origin") or "",
+                        "client": client_label(request.headers.get(CLIENT_HEADER)),
+                        "attempts": attempts,
+                    },
+                )
+            )
+        except Exception:  # noqa: BLE001 — a failed write must not mask the 401
+            pass
+
+    @app.middleware("http")
+    async def authenticate(
+        request: Request, call_next: Callable[[Request], Awaitable[Any]]
+    ) -> Any:
+        """Applied as middleware rather than per-route on purpose: a route added
+        later is authenticated by default, instead of being public until someone
+        remembers to decorate it."""
+        origin = request.headers.get("origin")
+        if not origin_allowed(origin, origins) and not same_origin(
+            origin, request.headers.get("host")
+        ):
+            _record_failure(request, "origin not allowed")
+            return JSONResponse({"detail": "origin not allowed"}, status_code=403)
+        presented = parse_bearer(request.headers.get("authorization"))
+        local = token_ok(presented, token)
+        # A device is named by its token, never by the header it chose to send.
+        device = None if local else devices.match(presented)
+        authenticated = local or device is not None
+        request.state.authenticated = authenticated
+        request.state.client = (
+            f"device:{device}" if device
+            else client_label(request.headers.get(CLIENT_HEADER)) if local
+            else "unauthenticated"
+        )
+        path = request.url.path
+        if path == "/" or path.startswith(PUBLIC_PREFIX):
+            page = await call_next(request)
+            page.headers.update(WEB_HEADERS)
+            return page
+        if not authenticated and path not in PUBLIC_PATHS:
+            _record_failure(request, "no token" if presented is None else "bad token")
+            return JSONResponse(
+                {"detail": "unauthorized"},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return await call_next(request)
+
+    @app.get("/")
+    async def web() -> FileResponse:
+        return FileResponse(WEB_DIR / "index.html")
+
+    app.mount("/app", StaticFiles(directory=WEB_DIR), name="web")
+
     @app.post("/v1/turns")
     async def run_turn(req: TurnRequest) -> StreamingResponse:
         async def sse() -> Any:
-            async for ev in orch.run_turn(req.session_id, req.input):
+            async for ev in orch.run_turn(
+                req.session_id, req.input, spoken_language=req.spoken_language
+            ):
                 yield f"data: {stream_event_json(ev)}\n\n"
 
         return StreamingResponse(sse(), media_type="text/event-stream")
 
+    @app.get("/v1/approvals")
+    async def list_approvals() -> dict[str, Any]:
+        """Cards waiting for a person, whichever surface started the work."""
+        return {"approvals": approvals.pending()}
+
     @app.post("/v1/approvals/{approval_id}")
-    async def decide(approval_id: str, decision: ApprovalDecision) -> dict[str, bool]:
-        ok = approvals.resolve(approval_id, decision.approved, decision.scope)
+    async def decide(
+        approval_id: str, decision: ApprovalDecision, request: Request
+    ) -> dict[str, bool]:
+        # Which client decided travels with the decision into the audit chain. An
+        # approval that cannot name who gave it is the gap E0 exists to close:
+        # "approved" with no actor is indistinguishable from "approved by someone
+        # on the WiFi".
+        ok = approvals.resolve(
+            approval_id, decision.approved, decision.scope, request.state.client
+        )
         if not ok:
             raise HTTPException(404, "no such pending approval")
         return {"ok": True}
@@ -261,20 +432,12 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
             raise HTTPException(404, "unknown turn")
         return {"turn_id": turn_id, "spans": spans}
 
-    class IngestRequest(BaseModel):
-        path: str
-
-    class RecallRequest(BaseModel):
-        q: str
-        k: int = 6
-
-    class ForgetRequest(BaseModel):
-        event_id: str
-        reason: str = "user request"
-
     @app.post("/v1/ingest")
-    async def ingest(req: IngestRequest) -> dict[str, Any]:
-        return ingestor.ingest_path(req.path)
+    def ingest(req: IngestRequest) -> dict[str, Any]:
+        # Not async: a year of mail takes minutes, and on the event loop it would
+        # freeze every turn and approval. The lock stops two imports duplicating.
+        with ingest_lock:
+            return ingestor.ingest_path(req.path)
 
     @app.post("/v1/memory/query")
     async def memory_query(req: RecallRequest) -> dict[str, Any]:
@@ -294,6 +457,15 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
     @app.post("/v1/memory/reindex")
     async def memory_reindex() -> dict[str, int]:
         return {"reprojected": memory.reindex()}
+
+    @app.get("/v1/graph")
+    async def graph(entity: str = "", limit: int = 20) -> dict[str, Any]:
+        if not entity.strip():
+            return {"entities": memory.entities(limit)}
+        found = memory.related(entity, limit)
+        if found is None:
+            raise HTTPException(404, "nothing in memory mentions that")
+        return found
 
     @app.get("/v1/events")
     async def get_events(limit: int = 20) -> dict[str, Any]:
@@ -329,8 +501,41 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
             ]
         }
 
+    running: set[str] = set()  # missions being run right now
+
+    @app.post("/v1/missions/{mission_id}/run")
+    async def run_mission(mission_id: str) -> StreamingResponse:
+        """Run or resume a mission here, so its cards reach every surface."""
+        if missions.state(mission_id) is None:
+            raise HTTPException(404, "no such mission")
+        if mission_id in running:
+            raise HTTPException(409, "this mission is already running")
+
+        async def sse() -> Any:
+            # Checked again: two requests can both pass the check above before
+            # either stream starts, and a step must never run twice.
+            if mission_id in running:
+                yield 'data: {"kind": "error", "message": "this mission is already running"}\n\n'
+                return
+            running.add(mission_id)
+            try:
+                runner = MissionRunner(config, missions, policy, executor, approvals)
+                async for ev in runner.run(mission_id):
+                    yield f"data: {stream_event_json(ev)}\n\n"
+            finally:
+                running.discard(mission_id)
+
+        return StreamingResponse(sse(), media_type="text/event-stream")
+
     @app.get("/v1/health")
-    async def health() -> dict[str, Any]:
+    async def health(request: Request) -> dict[str, Any]:
+        # Open, because the CLI needs it to find an already-running gateway and to
+        # warn about a stale one, and both must work before anything holds a token.
+        # An anonymous caller therefore gets the two facts those checks need and
+        # nothing else: provider, model, spend and chain state describe the
+        # person's setup and are not a stranger's business.
+        if not request.state.authenticated:
+            return redact_health({}, build)
         governor = _make_governor(config, events)
         spend = governor.month_to_date()
         day = governor.today()
@@ -358,6 +563,11 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
                 ],
             },
             "ok": True,
+            "authenticated": True,
+            # Whether the gateway is reachable from off this machine, so a surface
+            # can say so rather than leaving it to be discovered.
+            "bind": config.bind,
+            "bound_wide": config.bound_wide,
             "provider": gateway.provider,
             # The model actually serving, resolved: "auto" is meaningless to a
             # person staring at a banner, and which local model answered is the
@@ -379,6 +589,45 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
                 "over_budget": spend.over_budget,
                 "warning": spend.warning,
             },
+        }
+
+    @app.get("/v1/mcp")
+    async def mcp_state(connect: bool = True) -> dict[str, Any]:
+        """Installed plugins and what they are costing.
+
+        Connecting is the default because the honest answer to "what is
+        resident?" requires having asked the servers what they offer — a
+        registered plugin that will not start costs nothing and must not be
+        reported as if it were available. Pass `connect=false` for a registry-only
+        listing that spawns nothing.
+        """
+        if connect:
+            await mcp.sync()
+        problems = mcp.problems()
+        resident = {c.server: c for c in mcp.resident()}
+        return {
+            "budget": mcp.cost(),
+            "servers": [
+                {
+                    "name": s.name,
+                    "command": list(s.command),
+                    "enabled": s.enabled,
+                    "trust": s.trust,
+                    "env_passthrough": list(s.env_passthrough),
+                    "added": s.added.isoformat(),
+                    "problem": problems.get(s.name, ""),
+                    "actions": list(resident[s.name].actions) if s.name in resident else [],
+                    # Which degradation step this plugin's schema landed on, so a
+                    # budget that is quietly costing fidelity is visible.
+                    "detail": resident[s.name].detail if s.name in resident else "",
+                    "tokens": resident[s.name].tokens if s.name in resident else 0,
+                    "rules": {
+                        action: decision.value
+                        for action, decision in mcp_registry.rules(s.name).items()
+                    },
+                }
+                for s in mcp_registry.servers()
+            ],
         }
 
     @app.get("/v1/nudges")
@@ -456,6 +705,9 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
         task = getattr(app.state, "sentinel_task", None)
         if task is not None:
             task.cancel()
+        # Before the executor, so a plugin subprocess is never orphaned by a
+        # shutdown that failed halfway.
+        await mcp.close()
         await executor.close()
 
     return app

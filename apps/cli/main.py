@@ -22,19 +22,22 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.tree import Tree
 
+from apps import surface as _surface
 from apps.surface import (
     BASE,
     approval_body,
+    TOO_LATE,
+    answer_marks,
     send_approval,
+    stream_mission,
     stream_turn,
 )
-from apps.surface import preview_block as _preview_block
 from apps.surface import served_tag as _served_tag
 from core.config import CONFIG
 from core.cost.governor import LOCAL_PROVIDERS
 
 if TYPE_CHECKING:
-    from core.orchestrator.loop import ApprovalRegistry, StreamEvent
+    pass
 
 app = typer.Typer(help="M.I.K.E.Y — personal AI cognitive operating system (Gen 1)")
 console = Console()
@@ -42,7 +45,7 @@ console = Console()
 
 def _server_running() -> bool:
     try:
-        return httpx.get(f"{BASE}/v1/health", timeout=2.0).status_code == 200
+        return _surface.rget(f"{BASE}/v1/health", timeout=2.0).status_code == 200
     except httpx.HTTPError:
         return False
 
@@ -52,7 +55,7 @@ def _warn_if_stale() -> None:
     from core.gateway.app import build_id
 
     try:
-        running = httpx.get(f"{BASE}/v1/health", timeout=2.0).json().get("build", "?")
+        running = _surface.rget(f"{BASE}/v1/health", timeout=2.0).json().get("build", "?")
     except httpx.HTTPError:
         return
     local = build_id()
@@ -72,7 +75,7 @@ def _start_server_in_thread() -> None:
     from core.gateway.app import create_app
 
     server = uvicorn.Server(
-        uvicorn.Config(create_app(), host="127.0.0.1", port=CONFIG.port, log_level="warning")
+        uvicorn.Config(create_app(), host=CONFIG.bind, port=CONFIG.port, log_level="warning")
     )
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
@@ -92,11 +95,180 @@ def _ensure_server() -> None:
 
 
 @app.command()
-def serve() -> None:
+def serve(
+    bind: str = typer.Option(
+        None,
+        "--bind",
+        help="Interface to listen on. 'lan' means every interface, so other "
+        "devices on your network can reach it. Default: localhost only.",
+    ),
+) -> None:
     """Run the gateway in the foreground (for a separate terminal)."""
     from core.gateway.app import create_app
+    from core.gateway.auth import reachable_host
 
-    uvicorn.run(create_app(), host="127.0.0.1", port=CONFIG.port)
+    host = CONFIG.bind if bind is None else ("0.0.0.0" if bind == "lan" else bind)  # noqa: S104
+    if host not in ("127.0.0.1", "localhost", "::1", "[::1]"):
+        # Said plainly, once, at the point of exposure. Listening on the network
+        # is the right thing to do for a phone and the wrong thing to do by
+        # accident, and the difference is whether anyone said it out loud.
+        console.print(
+            Panel(
+                f"listening on [bold]{host}:{CONFIG.port}[/bold] — reachable from your "
+                f"network, not just this machine.\nEvery request needs the bearer "
+                f"token; run [bold]mikey pair[/bold] to enrol a device.\n"
+                f"[dim]reachable at http://{reachable_host(host)}:{CONFIG.port}[/dim]",
+                title="EXPOSED TO THE NETWORK",
+                border_style="yellow",
+            )
+        )
+    uvicorn.run(create_app(), host=host, port=CONFIG.port)
+
+
+def _devices() -> Any:
+    from core.events.store import EventStore
+    from core.gateway.devices import DeviceRegistry
+    from core.storage.db import Database
+
+    CONFIG.ensure_dirs()
+    return DeviceRegistry(EventStore(Database(CONFIG.db_path)), CONFIG.device_id)
+
+
+@app.command("devices")
+def devices_cmd() -> None:
+    """List the phones and other devices that can reach M.I.K.E.Y."""
+    live = _devices().devices()
+    if not live:
+        console.print("[dim]no devices: add one with[/dim] mikey pair <name>")
+    for d in live:
+        console.print(f"[bold]{d.name}[/bold] · since {d.enrolled.astimezone():%d %b %Y %H:%M}")
+
+
+@app.command("revoke")
+def revoke_cmd(name: str = typer.Argument(..., help="the device to cut off")) -> None:
+    """Cut a device off. Takes effect on its next request; no restart needed."""
+    if not _devices().revoke(name):
+        console.print(f"[red]no such device:[/red] {name}")
+        raise typer.Exit(1)
+    console.print(f"[green]revoked[/green] {name}")
+
+
+@app.command("web")
+def web_cmd() -> None:
+    """Open the web client in your browser, already signed in."""
+    import webbrowser
+
+    from core.gateway.auth import pair_url
+
+    ours = not _server_running()
+    _ensure_server()
+    _, token = _devices().enrol("browser")
+    webbrowser.open(pair_url(BASE, token))
+    console.print(f"[green]opened[/green] {BASE}")
+    if ours:  # the gateway is a thread of this process and dies with it
+        console.print("[dim]keep this window open; ctrl+c stops Mikey[/dim]")
+        try:
+            while True:
+                time.sleep(3600)
+        except KeyboardInterrupt:
+            pass
+
+
+@app.command("graph")
+def graph_cmd(
+    name: str = typer.Argument("", help="a person, place or thing; empty lists the most mentioned"),
+) -> None:
+    """Show what appears together in memory, and how often."""
+    _ensure_server()
+    resp = _surface.rget(f"{BASE}/v1/graph", params={"entity": name}, timeout=30.0)
+    if resp.status_code == 404:
+        console.print(f"[dim]nothing in memory mentions {name}[/dim]")
+        return
+    data = resp.json()
+    if not name:
+        for e in data["entities"]:
+            console.print(f"{e['memories']:>4}  {e['entity']}", markup=False)
+        return
+    console.print(f"{data['entity']}: in {data['memories']} memories", markup=False)
+    for r in data["related"]:
+        mark = "" if r["trusted"] else "  (untrusted source)"
+        console.print(f"{r['weight']:>4}  {r['entity']}{mark}", markup=False)
+
+
+@app.command()
+def pair(
+    name: str = typer.Argument("phone", help="what to call this device"),
+    url: str = typer.Option(
+        "", "--url", help="the address the device will use, e.g. https://laptop.tailnet.ts.net"
+    ),
+) -> None:
+    """Enrol another device (your phone): prints the URL and token to use.
+
+    Each device gets its own token. Pairing a name again replaces its token.
+
+    The token goes in the URL *fragment*, which browsers never send to a server —
+    so pairing does not leave the credential in an access log, a proxy's history,
+    or the Referer of anything the page later loads.
+    """
+    from core.gateway.auth import pair_url, reachable_host
+
+    if url and not url.startswith(("http://", "https://")):
+        console.print("[red]--url must start with http:// or https://[/red]")
+        raise typer.Exit(1)
+    try:
+        name, token = _devices().enrol(name)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1) from None
+    base = url or f"http://{reachable_host(CONFIG.bind)}:{CONFIG.port}"
+    link = pair_url(base, token)
+
+    if not url and not CONFIG.bound_wide:
+        console.print(
+            Panel(
+                "The gateway is bound to [bold]localhost[/bold], so another device "
+                "cannot reach it yet.\nStart it with [bold]mikey serve --bind lan[/bold] "
+                "(or set MIKEY_BIND) first, or use Tailscale and pass its address with "
+                "[bold]--url[/bold].",
+                title="not reachable yet",
+                border_style="yellow",
+            )
+        )
+
+    try:  # optional: the URL below is enough on its own
+        import qrcode
+
+        qr = qrcode.QRCode(border=2)
+        qr.add_data(link)
+        # Drawn with coloured spaces rather than block characters, because
+        # qrcode's own print_ascii() uses U+2580-range half-blocks and a cp1252
+        # console raises mid-render trying to encode them — the same failure the
+        # approval card's ASCII-only rule exists for. Spaces encode everywhere,
+        # and two per module keeps the aspect ratio square enough to scan.
+        from rich.text import Text
+
+        for row in qr.get_matrix():
+            # Built as Text rather than markup: rich trims whitespace-only markup
+            # spans, which silently rendered the whole code blank.
+            line = Text()
+            for dark in row:
+                # A dark module carries "##" *and* a black background, so it reads
+                # as a solid cell in a colour terminal and still as a filled one
+                # where colour is unavailable (a redirected or dumb console).
+                line.append("##" if dark else "  ", style="on black" if dark else "on white")
+            console.print(line)
+    except ImportError:
+        console.print("[dim](install `qrcode` for a scannable code: uv add qrcode)[/dim]")
+
+    console.print(
+        Panel(
+            f"[bold]{link}[/bold]\n\n"
+            "[dim]Shown once. Anything holding this link can approve actions, so treat it "
+            f"like a password. `mikey revoke {name}` cuts this device off.[/dim]",
+            title=f"pair {name}",
+            border_style="green",
+        )
+    )
 
 
 def _fallback_subtitle(ev: dict[str, Any], primary: str) -> str | None:
@@ -193,6 +365,10 @@ class _Sitting:
     def __init__(self) -> None:
         self.said = 0
         self.delivered_at: list[Any] = []
+        #: Held-back reasons already mentioned. Without this the same
+        #: "(1 more held back — outside waking hours)" printed after EVERY turn
+        #: for a whole evening, which is how a useful line becomes wallpaper.
+        self.mentioned_holds: set[str] = set()
 
 
 def _collect_nudges(
@@ -209,7 +385,7 @@ def _collect_nudges(
     from core.proactive.nudge import Nudge
 
     try:
-        body = httpx.get(f"{BASE}/v1/nudges", timeout=5.0).json()
+        body = _surface.rget(f"{BASE}/v1/nudges", timeout=5.0).json()
     except (httpx.HTTPError, ValueError):
         return []
     pending = body.get("nudges", [])
@@ -250,7 +426,7 @@ def _collect_nudges(
         sitting.said += 1
         sitting.delivered_at.append(now_local)
         try:
-            httpx.post(
+            _surface.rpost(
                 f"{BASE}/v1/nudges/{nudge.id}",
                 json={"outcome": "shown", "how": how},
                 timeout=5.0,
@@ -258,7 +434,11 @@ def _collect_nudges(
         except httpx.HTTPError:
             pass
 
-    if held:
+    if held and held[0][1] not in sitting.mentioned_holds:
+        # Said once per reason, not once per turn. The reason a nudge is held —
+        # quiet hours, the per-session ceiling — does not change between one turn
+        # and the next, so repeating it is noise that trains you to skip the line.
+        sitting.mentioned_holds.add(held[0][1])
         console.print(f"[dim]({len(held)} more held back — {held[0][1]})[/dim]")
 
     if mouth is not None:
@@ -270,9 +450,49 @@ def _collect_nudges(
     return [by_id[n.id] for n in speak]
 
 
+def _await_key(options: str, timeout_s: float) -> str | None:
+    """One keypress from `options`, or None if nobody pressed one in time.
+
+    Single-key, like the HUD's approvals, and with a deadline — because the voice
+    loop cannot hear anything while it waits for the keyboard. An unanswered card
+    stops M.I.K.E.Y listening entirely, which from across the room is
+    indistinguishable from it having crashed. That is exactly how a working wake
+    word read as "it stopped responding".
+    """
+    deadline = time.monotonic() + timeout_s
+    try:
+        import msvcrt  # Windows
+    except ImportError:
+        import select
+
+        while time.monotonic() < deadline:
+            if select.select([sys.stdin], [], [], 0.2)[0]:
+                char = sys.stdin.read(1).lower()
+                if char in options:
+                    return char
+        return None
+    while time.monotonic() < deadline:
+        if msvcrt.kbhit():
+            char = msvcrt.getwch().lower()
+            if char in options:
+                return char
+        time.sleep(0.05)
+    return None
+
+
 def _handle_approval(
-    client: httpx.Client, ev: dict[str, Any], mouth: Any | None = None
+    client: httpx.Client,
+    ev: dict[str, Any],
+    mouth: Any | None = None,
+    timeout_s: float | None = None,
 ) -> None:
+    """Show a card and send the decision.
+
+    `timeout_s` is set by the voice loop only. At a keyboard, blocking forever is
+    right: the card waits as long as you need. Hands-free it is wrong, so an
+    unanswered card is denied out loud and listening resumes — a denial you can
+    retry is far better than a session that has silently stopped hearing you.
+    """
     preview = ev.get("preview") or {}
     body, border = approval_body(ev)
     console.print(
@@ -287,13 +507,35 @@ def _handle_approval(
         _speak(
             mouth,
             approval_announcement(
-                ev["tool"], str(ev.get("reason", "")), bool(preview.get("destructive"))
+                ev["tool"],
+                str(ev.get("reason", "")),
+                bool(preview.get("destructive")),
+                timeout_s,
             ),
         )
-    answer = console.input("[yellow]approve? \\[y]es / \\[n]o / \\[s]ession: [/yellow]").strip().lower()
+    if timeout_s is None:
+        answer = (
+            console.input("[yellow]approve? \\[y]es / \\[n]o / \\[s]ession: [/yellow]")
+            .strip()
+            .lower()
+        )
+    else:
+        console.print(
+            f"[yellow]approve? \\[y]es / \\[n]o / \\[s]ession "
+            f"[dim](one key · denied in {timeout_s:.0f}s if nobody answers)[/dim][/yellow]"
+        )
+        key = _await_key("yns", timeout_s)
+        if key is None:
+            console.print("[dim]no answer — denied, and still listening[/dim]")
+            _speak(mouth, "Nobody answered, so I've left it alone.")
+            if send_approval(client, ev["approval_id"], False, "once") is False:
+                console.print(TOO_LATE)
+            return
+        answer = key
     approved = answer in ("y", "yes", "s", "session")
     scope = "session" if answer in ("s", "session") else "once"
-    send_approval(client, ev["approval_id"], approved, scope)
+    if send_approval(client, ev["approval_id"], approved, scope) is False:
+        console.print(TOO_LATE)
 
 
 def _new_session_id() -> str:
@@ -306,7 +548,7 @@ def _new_session_id() -> str:
 def _latest_session_id() -> str | None:
     """The session of the most recent conversation turn, for `--continue`."""
     try:
-        events = httpx.get(f"{BASE}/v1/events", params={"limit": 200}, timeout=5.0).json()
+        events = _surface.rget(f"{BASE}/v1/events", params={"limit": 200}, timeout=5.0).json()
     except (httpx.HTTPError, ValueError):
         return None
     for ev in reversed(events.get("events", [])):  # newest last
@@ -333,7 +575,7 @@ def chat(
     what you've told M.I.K.E.Y before, it just doesn't replay the last conversation.
     """
     _ensure_server()
-    health = httpx.get(f"{BASE}/v1/health", timeout=5.0).json()
+    health = _surface.rget(f"{BASE}/v1/health", timeout=5.0).json()
     primary = health["provider"]
     fallback = health.get("fallback")
     model = health.get("model") or ""
@@ -376,7 +618,7 @@ def chat(
     sitting = _Sitting()
     _collect_nudges(sitting)
     last_turn: str | None = None
-    with httpx.Client(timeout=None) as client:
+    with _surface.client(timeout=None, client_name="cli") as client:
         while True:
             try:
                 user_input = console.input("[bold cyan]you>[/bold cyan] ").strip()
@@ -414,9 +656,15 @@ def _run_turn(
     user_input: str,
     primary: str,
     mouth: Any | None = None,
+    spoken_language: str = "",
+    approval_timeout_s: float | None = None,
 ) -> str | None:
     """Stream one turn to the console — and, with a `mouth`, out loud. Returns the
     turn id, or None if the turn never got far enough to have one.
+
+    `approval_timeout_s` is passed by the voice loop so an unanswered card is
+    denied rather than stopping the session from listening. None means wait
+    forever, which is what a keyboard session wants.
 
     Text chat and voice chat run the same loop deliberately: a spoken session shows
     the same approval cards, the same fallback warnings and the same traces. A
@@ -432,7 +680,9 @@ def _run_turn(
     tier = "T1"
     try:
         status.start()
-        for ev in stream_turn(client, session, user_input):
+        for ev in stream_turn(
+            client, session, user_input, spoken_language=spoken_language
+        ):
             kind = ev["kind"]
             status.stop()
             if kind == "status":
@@ -450,16 +700,19 @@ def _run_turn(
                 args = json.dumps(ev["args"], ensure_ascii=False)[:120]
                 console.print(f"[dim]→ {ev['tool']} {args}[/dim]{_served_tag(ev, primary)}")
             elif kind == "approval_request":
-                _handle_approval(client, ev, mouth)
+                _handle_approval(client, ev, mouth, approval_timeout_s)
             elif kind == "action_result":
                 mark = "[green]ok[/green]" if ev["ok"] else "[red]failed[/red]"
                 console.print(f"[dim]← {ev['tool']} {mark}[/dim]")
             elif kind == "final":
+                tier = ev.get("tier", tier)  # recalling something private raises it mid-turn
+                for mark in answer_marks(ev):
+                    console.print(mark)
                 console.print(Panel(
                     ev["text"], border_style="cyan", title="mikey",
                     subtitle=_fallback_subtitle(ev, primary),
                 ))
-                _speak(mouth, ev["text"], tier)
+                _speak_final(mouth, ev, tier)
             elif kind == "error":
                 console.print(f"[red]error:[/red] {ev['message']}")
                 _speak(mouth, "Something went wrong on that one.", tier)
@@ -506,7 +759,7 @@ def hud(
         raise typer.Exit(1) from None
 
     _ensure_server()
-    health = httpx.get(f"{BASE}/v1/health", timeout=5.0).json()
+    health = _surface.rget(f"{BASE}/v1/health", timeout=5.0).json()
     if not session:
         # Same rule as `mikey chat`: a fresh surface is a fresh conversation, so
         # an unrelated question cannot inherit the last one's history.
@@ -514,15 +767,69 @@ def hud(
     MikeyHud(session=session, primary=health["provider"]).run()
 
 
-def _speak(mouth: Any | None, text: str, tier: str = "T1") -> None:
-    """Say something, and mention it once if the voice couldn't."""
+#: Session state for the downgrade notice below — said once, not every turn.
+_voice_downgrade_said = False
+
+
+def _speak(mouth: Any | None, text: str, tier: str = "T1", language: str = "en") -> None:
+    """Say something, and mention it once if the voice couldn't — or wasn't the
+    one you asked for."""
+    global _voice_downgrade_said
     if mouth is None:
         return
     from core.events.schema import Tier
 
-    if not mouth.say(text, Tier.T0 if tier == "T0" else Tier.T1) and mouth.last_error:
+    said = mouth.say(text, Tier.T0 if tier == "T0" else Tier.T1, language=language)
+    if not said and mouth.last_error:
         console.print(f"[dim](voice: {mouth.last_error})[/dim]")
         mouth.last_error = None
+        return
+    # A neural voice that fails falls through to the local one, which SUCCEEDS —
+    # so `said` is True, `last_error` is never shown, and you simply start hearing
+    # a satnav without being told. That is the same silent downgrade the model
+    # gateway refuses to make (`mikey spend`'s whole reason for existing), so it
+    # gets the same treatment: say which voice actually spoke, once.
+    if (
+        not _voice_downgrade_said
+        and said
+        and tier != "T0"  # a private turn is MEANT to use the local voice
+        and CONFIG.voice_synth != "local"
+        and getattr(mouth, "last_used", None) == "local"
+    ):
+        _voice_downgrade_said = True
+        console.print(
+            f"[yellow](voice: you asked for '{CONFIG.voice_synth}' but it is "
+            "unreachable, so this is the local voice. `mikey voices --try "
+            "<id>` to test, `mikey doctor` for why.)[/yellow]"
+        )
+
+
+def _speak_final(mouth: Any | None, ev: dict[str, Any], tier: str) -> None:
+    """Speak a finished answer — in the language it was asked in, when it can be.
+
+    The screen has already shown the written (English) text; this decides what
+    comes out of the speaker. Every fallback path ends in speaking the English,
+    because a silent assistant reads as a broken one.
+    """
+    if mouth is None:
+        return
+    from core.voice.language import choose_spoken
+
+    language = str(ev.get("spoken_language") or "")
+    if not language:
+        _speak(mouth, ev["text"], tier)
+        return
+    choice = choose_spoken(
+        written=ev["text"],
+        spoken=ev.get("spoken"),
+        language=language,
+        written_language=CONFIG.written_language,
+        can_speak=mouth.speaks(language),
+        private=tier == "T0",
+    )
+    if choice.note:
+        console.print(f"[dim](spoken in English: {choice.note})[/dim]")
+    _speak(mouth, choice.text, tier, language=choice.language)
 
 
 @app.command()
@@ -535,6 +842,12 @@ def voice(
     listen_only: bool = typer.Option(
         False, "--mute", help="listen and transcribe, but reply in text only"
     ),
+    wake: bool = typer.Option(
+        None,
+        "--wake/--no-wake",
+        help="wait to be called by name ('hey mikey') before answering, so it can "
+        "be left running in a room. Default: MIKEY_WAKE, off.",
+    ),
 ) -> None:
     """Talk to M.I.K.E.Y and hear it back.
 
@@ -542,14 +855,19 @@ def voice(
     Approvals still go through the keyboard: voice widens what you can ask for, it
     does not widen what can be authorised. Say "stop" while it's talking to cut it
     off, "goodbye" to end the session.
+
+    With `--wake` it ignores the room until you say **"hey mikey"**, answers for a
+    while, then goes back to ignoring it. That is the difference between a session
+    you started and something you can leave on.
     """
+    from core.voice.language import heard_language, language_name
     from core.voice.listen import Ears, Microphone, MicrophoneUnavailable, WhisperTranscriber
     from core.voice.mouth import Mouth
-    from core.voice.session import Decision, interpret
+    from core.voice.session import Decision, interpret, wake_pattern
     from core.voice.synth import make_synth
 
     _ensure_server()
-    health = httpx.get(f"{BASE}/v1/health", timeout=5.0).json()
+    health = _surface.rget(f"{BASE}/v1/health", timeout=5.0).json()
     primary = health["provider"]
 
     kind = (synth or CONFIG.voice_synth).lower()
@@ -558,7 +876,7 @@ def voice(
     tiered = make_synth(kind, CONFIG.voice_name)
     mouth = Mouth(tiered) if tiered is not None else None
 
-    transcriber = WhisperTranscriber(CONFIG.stt_model)
+    transcriber = WhisperTranscriber(CONFIG.stt_model, language=CONFIG.stt_language, written=CONFIG.written_language)
     ears = Ears(Microphone(), transcriber)
     with console.status("[dim]loading the speech model…[/dim]", spinner="dots"):
         try:
@@ -580,14 +898,29 @@ def voice(
         if mouth is not None
         else "voice: [dim]muted — replies on screen only[/dim]"
     )
+    wake_mode = CONFIG.wake_word if wake is None else wake
+    waker = wake_pattern(CONFIG.wake_phrase)
+    awake = not wake_mode  # without the gate it is always listening to you
+    last_turn = time.monotonic()
+    called_it = CONFIG.wake_phrase or "hey mikey"
     console.print(
         Panel(
-            f"{voice_line} · hearing: [bold]{CONFIG.stt_model}[/bold] [dim](on-device)[/dim] · "
+            f"{voice_line} · hearing: [bold]{CONFIG.stt_model}[/bold] "
+            f"[dim](on-device, {CONFIG.stt_language})[/dim] · "
             f"provider: {primary}\n"
             + (f"[yellow]continuing[/yellow] {session}" if continuing
                else f"[green]new conversation[/green] {session}")
-            + "\n[dim]speak after the prompt · \"stop\" cuts it off · \"goodbye\" ends · "
-            "Ctrl+C to quit · `mikey chat` to type[/dim]",
+            + (
+                f"\n[bold cyan]wake word on[/bold cyan] — say “{called_it}”. "
+                f"Anything else in the room is ignored; it stops answering after "
+                f"{CONFIG.wake_timeout_s:.0f}s of silence."
+                if wake_mode
+                else "\n[dim]no wake word: everything it hears is a turn "
+                "(`--wake` to change that)[/dim]"
+            )
+            + "\n[dim]speak after the prompt · \"stop\" cuts it off · \"goodbye\" "
+            + ("sleeps" if wake_mode else "ends")
+            + " · Ctrl+C to quit · `mikey chat` to type[/dim]",
             title="M.I.K.E.Y — voice",
         )
     )
@@ -598,13 +931,26 @@ def voice(
     sitting = _Sitting()
     _collect_nudges(sitting, mouth, how="voice")
 
-    with httpx.Client(timeout=None) as client:
+    with _surface.client(timeout=None, client_name="cli") as client:
         while True:
             try:
                 # Checked between turns, so M.I.K.E.Y can speak first — but never
                 # over the answer to something that was actually asked for.
                 _collect_nudges(sitting, mouth, how="voice")
-                console.print("[bold cyan]listening…[/bold cyan]")
+                if wake_mode and awake and time.monotonic() - last_turn > CONFIG.wake_timeout_s:
+                    # Measured from the last thing SAID, not from waking: a run of
+                    # follow-ups keeps it up, and a conversation that drifts off
+                    # lets it go without anyone having to dismiss it.
+                    awake = False
+                    console.print(f"[dim](back to sleep — say “{called_it}”)[/dim]")
+                if awake:
+                    console.print("[bold cyan]listening…[/bold cyan]")
+                # Nothing printed while asleep. `ears.listen()` returns after ~20s
+                # of silence and the loop goes round again, so a status line here
+                # would be a hundred-odd lines an hour on something whose whole
+                # purpose is to be left running. Entering sleep says so once, and
+                # the "(ignored: …)" lines are the evidence it is still awake to
+                # the room.
                 heard = ears.listen()
             except MicrophoneUnavailable as exc:
                 console.print(f"[red]microphone stopped:[/red] {exc}")
@@ -613,9 +959,35 @@ def voice(
                 console.print("\n[dim]bye[/dim]")
                 return
 
-            said = interpret(heard.text, speaking=mouth is not None and mouth.speaking)
+            said = interpret(
+                heard.text,
+                speaking=mouth is not None and mouth.speaking,
+                wake_mode=wake_mode,
+                awake=awake,
+                wake=waker,
+            )
+            if said.woke and not awake:
+                awake = True
+                last_turn = time.monotonic()
+            if said.decision is Decision.WAKE:
+                # Called by name with nothing asked. Answering out loud matters:
+                # otherwise there is no way to tell whether it heard you, and you
+                # end up saying the name twice every time.
+                console.print("[bold cyan]awake[/bold cyan]")
+                _speak(mouth, "Yes?")
+                last_turn = time.monotonic()
+                continue
+            if said.decision is Decision.SLEEP:
+                awake = False
+                console.print(f"[dim](sleeping — say “{called_it}”)[/dim]")
+                _speak(mouth, "Standing by.")
+                continue
             if said.decision is Decision.IGNORE:
                 if heard.text.strip():
+                    # Printed even when asleep, and deliberately: an always-on
+                    # microphone that shows nothing is indistinguishable from one
+                    # that is recording you. This line is the evidence that what
+                    # the room said was heard and dropped.
                     console.print(f"[dim](ignored: “{heard.text.strip()}”)[/dim]")
                 continue
             if said.decision is Decision.END_SESSION:
@@ -627,12 +999,28 @@ def voice(
                     mouth.hush()
                 continue
 
-            console.print(f"[bold cyan]you>[/bold cyan] {said.text}")
-            _run_turn(client, session, said.text, primary, mouth)
+            # What language this was spoken in, as far as it is worth acting on:
+            # an unsupported or low-confidence detection stays with the written
+            # language, so a noisy room cannot switch the conversation.
+            spoken_language = heard_language(
+                heard.language, heard.confidence, written=CONFIG.written_language
+            )
+            tag = ""
+            if spoken_language != CONFIG.written_language:
+                tag = f" [dim]({language_name(spoken_language)})[/dim]"
+            console.print(f"[bold cyan]you>[/bold cyan] {said.text}{tag}")
+            # Always declared, even when it is the written language: knowing a
+            # turn was SPOKEN is what keeps the answer short enough to listen to.
+            _run_turn(client, session, said.text, primary, mouth,
+                      spoken_language=spoken_language,
+                      approval_timeout_s=CONFIG.voice_approval_timeout_s)
+            # After the turn, not before: a 30-second answer must not eat the
+            # window you have to ask a follow-up in.
+            last_turn = time.monotonic()
 
 
 def _print_trace(turn_id: str) -> None:
-    data = httpx.get(f"{BASE}/v1/traces/{turn_id}", timeout=5.0).json()
+    data = _surface.rget(f"{BASE}/v1/traces/{turn_id}", timeout=5.0).json()
     tree = Tree(f"[bold]turn {turn_id}[/bold]")
     nodes: dict[str, Tree] = {}
     for s in data["spans"]:
@@ -647,7 +1035,7 @@ def trace(turn_id: str = typer.Argument(None)) -> None:
     """Show the trace tree for a turn (defaults to the most recent)."""
     _ensure_server()
     if turn_id is None:
-        turns = httpx.get(f"{BASE}/v1/traces?limit=1", timeout=5.0).json()["turns"]
+        turns = _surface.rget(f"{BASE}/v1/traces?limit=1", timeout=5.0).json()["turns"]
         if not turns:
             console.print("[dim]no turns recorded yet[/dim]")
             return
@@ -659,7 +1047,7 @@ def trace(turn_id: str = typer.Argument(None)) -> None:
 def events(limit: int = 20) -> None:
     """Show recent events from the event log."""
     _ensure_server()
-    data = httpx.get(f"{BASE}/v1/events?limit={limit}", timeout=5.0).json()
+    data = _surface.rget(f"{BASE}/v1/events?limit={limit}", timeout=5.0).json()
     for ev in data["events"]:
         console.print(
             f"[dim]{ev['ts']}[/dim] [bold]{ev['type']}[/bold] "
@@ -671,7 +1059,7 @@ def events(limit: int = 20) -> None:
 def ingest(path: str) -> None:
     """Ingest a text file or directory into memory."""
     _ensure_server()
-    report = httpx.post(f"{BASE}/v1/ingest", json={"path": path}, timeout=300.0).json()
+    report = _surface.rpost(f"{BASE}/v1/ingest", json={"path": path}, timeout=300.0).json()
     if not report.get("ok"):
         console.print(f"[red]{report.get('error', 'ingest failed')}[/red]")
         return
@@ -686,7 +1074,7 @@ def ingest(path: str) -> None:
 def recall(query: str, k: int = 6) -> None:
     """Search memory; results carry source, date, and trust level."""
     _ensure_server()
-    data = httpx.post(f"{BASE}/v1/memory/query", json={"q": query, "k": k}, timeout=30.0).json()
+    data = _surface.rpost(f"{BASE}/v1/memory/query", json={"q": query, "k": k}, timeout=30.0).json()
     if "hits" not in data:
         console.print(f"[red]server error:[/red] {data} — is the gateway on an old build?")
         return
@@ -721,7 +1109,7 @@ def recall(query: str, k: int = 6) -> None:
 def forget(event_id: str) -> None:
     """Tombstone a memory and verify it is gone from every projection."""
     _ensure_server()
-    report = httpx.post(
+    report = _surface.rpost(
         f"{BASE}/v1/memory/forget", json={"event_id": event_id}, timeout=30.0
     ).json()
     mark = "[green]verified forgotten[/green]" if report["verified"] else "[red]NOT VERIFIED[/red]"
@@ -732,7 +1120,7 @@ def forget(event_id: str) -> None:
 def reindex() -> None:
     """Rebuild the memory index from the event log (projections are disposable)."""
     _ensure_server()
-    report = httpx.post(f"{BASE}/v1/memory/reindex", timeout=300.0).json()
+    report = _surface.rpost(f"{BASE}/v1/memory/reindex", timeout=300.0).json()
     console.print(f"[green]reprojected[/green] {report['reprojected']} events")
 
 
@@ -889,6 +1277,12 @@ def reasoning_eval_cmd(
         "limit (Groq free tier is 12k TPM and a case costs ~2.4k input + up to "
         "max_tokens reserved — about 3 cases/min, so the golden set takes ~5 min)",
     ),
+    with_plugins: bool = typer.Option(
+        False,
+        "--with-plugins",
+        help="run the set twice — native tools, then native + every resident plugin — "
+        "and report what having the plugins available costs the model's judgement",
+    ),
 ) -> None:
     """Score tool-use reasoning on the golden set; optionally shadow-compare a
     second provider (sovereignty S0). Promotes nothing — it only measures."""
@@ -899,6 +1293,10 @@ def reasoning_eval_cmd(
 
     cases = load_reasoning_golden()
     primary = _make_adapter(CONFIG)
+
+    if with_plugins:
+        _plugin_regression_eval(primary, cases, pace)
+        return
 
     def _cats(report: Any) -> str:
         return " · ".join(f"{c} {r:.0%}" for c, r in sorted(report.by_category.items()))
@@ -1207,7 +1605,7 @@ def brief_cmd(
     """
     _ensure_server()
     try:
-        data = httpx.get(f"{BASE}/v1/brief", params={"hours": hours}, timeout=30.0).json()
+        data = _surface.rget(f"{BASE}/v1/brief", params={"hours": hours}, timeout=30.0).json()
     except (httpx.HTTPError, ValueError) as exc:
         console.print(f"[red]could not reach the gateway:[/red] {exc}")
         raise typer.Exit(1) from exc
@@ -1241,7 +1639,7 @@ def nudges_cmd(
     being raised at all, without anyone having to find a setting.
     """
     _ensure_server()
-    body = httpx.get(f"{BASE}/v1/nudges", timeout=5.0).json()
+    body = _surface.rget(f"{BASE}/v1/nudges", timeout=5.0).json()
     pending = body.get("nudges", [])
 
     if dismiss:
@@ -1250,7 +1648,7 @@ def nudges_cmd(
             console.print(f"[yellow]nothing pending matches '{dismiss}'[/yellow]")
             raise typer.Exit(1)
         for n in targets:
-            httpx.post(
+            _surface.rpost(
                 f"{BASE}/v1/nudges/{n['id']}",
                 json={"outcome": "dismissed", "how": "cli"},
                 timeout=5.0,
@@ -1438,64 +1836,37 @@ def mission_run_cmd(mission_id: str = typer.Argument(..., help="mission id to ru
 
 
 def _run_mission(mission_id: str) -> None:
-    import asyncio
-
-    from core.events.store import EventStore
-    from core.executor_client import ExecutorClient
-    from core.missions.runner import MissionRunner
-    from core.missions.store import MissionStore
-    from core.orchestrator.loop import ApprovalRegistry
-    from core.policy.engine import PolicyEngine
-    from core.storage.db import Database
-
-    async def _drive() -> None:
-        db = Database(CONFIG.db_path)
-        approvals = ApprovalRegistry()
-        executor = ExecutorClient(CONFIG.workspace)
+    """Runs in the gateway, not here, so a step can be approved from any device."""
+    _ensure_server()
+    with _surface.client() as client:
         try:
-            missions = MissionStore(EventStore(db), CONFIG.device_id)
-            policy = PolicyEngine(db)
-            runner = MissionRunner(CONFIG, missions, policy, executor, approvals)
-            async for ev in runner.run(mission_id):
-                _render_mission_event(ev, approvals)
-        finally:
-            await executor.close()
-            db.close()
-
-    asyncio.run(_drive())
+            for ev in stream_mission(client, mission_id):
+                _render_mission_event(client, ev)
+        except httpx.HTTPStatusError as exc:
+            reason = {404: "no such mission", 409: "this mission is already running"}
+            console.print(f"[red]{reason.get(exc.response.status_code, str(exc))}[/red]")
+            raise typer.Exit(1) from None
 
 
-def _render_mission_event(ev: StreamEvent, approvals: ApprovalRegistry) -> None:
-    if ev.kind == "status":
+def _render_mission_event(client: httpx.Client, ev: dict[str, Any]) -> None:
+    kind = ev["kind"]
+    if kind == "status":
         console.print(
-            f"[dim]mission: {ev.data.get('goal', '')} · "
-            f"resuming at {ev.data.get('resuming_at')}/{ev.data.get('total')}[/dim]"
+            f"[dim]mission: {ev.get('goal', '')} · "
+            f"resuming at {ev.get('resuming_at')}/{ev.get('total')}[/dim]"
         )
-    elif ev.kind == "action":
-        args = json.dumps(ev.data.get("args", {}), ensure_ascii=False)[:80]
-        console.print(f"[dim]→ step {ev.data['step']}: {ev.data['tool']} {args}[/dim]")
-    elif ev.kind == "approval_request":
-        block, border = _preview_block(ev.data.get("preview"))
-        console.print(
-            Panel(
-                f"[bold]{ev.data['tool']}[/bold]\n"
-                f"{json.dumps(ev.data.get('args', {}), ensure_ascii=False)}"
-                f"{block}",
-                title=f"approve step {ev.data['step']}?",
-                border_style=border,
-            )
-        )
-        ans = console.input("[yellow]approve? \\[y]es / \\[n]o / \\[s]ession: [/yellow]").strip().lower()
-        approved = ans in ("y", "yes", "s", "session")
-        scope = "session" if ans in ("s", "session") else "once"
-        approvals.resolve(ev.data["approval_id"], approved, scope)
-    elif ev.kind == "action_result":
-        mark = "[green]ok[/green]" if ev.data["ok"] else "[red]failed[/red]"
-        console.print(f"[dim]← step {ev.data['step']} {mark}[/dim]")
-    elif ev.kind == "final":
-        console.print(f"[green]mission {ev.data.get('status', 'done')}[/green]")
-    elif ev.kind == "error":
-        console.print(f"[red]{ev.data['message']}[/red]")
+    elif kind == "action":
+        args = json.dumps(ev.get("args", {}), ensure_ascii=False)[:80]
+        console.print(f"[dim]→ step {ev['step']}: {ev['tool']} {args}[/dim]")
+    elif kind == "approval_request":
+        _handle_approval(client, ev)
+    elif kind == "action_result":
+        mark = "[green]ok[/green]" if ev["ok"] else "[red]failed[/red]"
+        console.print(f"[dim]← step {ev['step']} {mark}[/dim]")
+    elif kind == "final":
+        console.print(f"[green]mission {ev.get('status', 'done')}[/green]")
+    elif kind == "error":
+        console.print(f"[red]{ev['message']}[/red]")
 
 
 def _ollama_models(base_url: str) -> list[str] | None:
@@ -1534,6 +1905,41 @@ def doctor() -> None:
             title="environment",
         )
     )
+
+    from core.gateway.auth import read_token, reachable_host, token_is_private
+
+    token = read_token(CONFIG)
+    private = token_is_private(CONFIG.token_path)
+    if token is None:
+        token_line = "[yellow]none yet — minted when the gateway first starts[/yellow]"
+    elif private is None:
+        token_line = (
+            f"[green]set[/green] {CONFIG.token_path} "
+            "[dim](Windows: protected by your user profile's ACL, not POSIX mode bits)[/dim]"
+        )
+    elif private:
+        token_line = f"[green]set, owner-only[/green] {CONFIG.token_path}"
+    else:
+        token_line = f"[red]set but readable by others[/red] {CONFIG.token_path}"
+    if CONFIG.bound_wide:
+        exposure = (
+            f"[yellow]reachable from your network[/yellow] at "
+            f"http://{reachable_host(CONFIG.bind)}:{CONFIG.port} — every request needs "
+            "the token (`mikey pair`)"
+        )
+    else:
+        exposure = "[green]this machine only[/green] — nothing on your network can reach it"
+    console.print(
+        Panel(
+            f"bind: [bold]{CONFIG.bind}:{CONFIG.port}[/bold]\n"
+            f"{exposure}\n"
+            f"bearer token: {token_line}",
+            title="gateway access",
+            border_style="yellow" if CONFIG.bound_wide else "green",
+        )
+    )
+
+    _doctor_voice()
 
     from core.config import available_cloud_providers, cloud_enabled
     from core.gateway.app import _make_fallbacks
@@ -1692,3 +2098,727 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+# --- MCP plugins (E1) --------------------------------------------------------
+
+mcp_app = typer.Typer(help="Plugins (MCP servers) M.I.K.E.Y may use.")
+app.add_typer(mcp_app, name="mcp")
+
+
+def _mcp_registry() -> Any:
+    from core.events.store import EventStore
+    from core.mcp.registry import ServerRegistry
+    from core.storage.db import Database
+
+    CONFIG.ensure_dirs()
+    return ServerRegistry(EventStore(Database(CONFIG.db_path)), CONFIG.device_id)
+
+
+def _mcp_state(connect: bool = True) -> dict[str, Any]:
+    """Live plugin state from the gateway, which is where the connections live."""
+    _ensure_server()
+    return _surface.get("/v1/mcp", timeout=180.0, connect=str(connect).lower())
+
+
+def _print_mcp_budget(budget: dict[str, Any]) -> None:
+    """The number ADR-002 exists to keep visible.
+
+    Tool schemas are re-sent on every model call of every step of every turn, so
+    what is resident is paid for continuously rather than once.
+    """
+    if not budget:
+        return
+    total = budget.get("total_tokens", 0)
+    cap = budget.get("budget_tokens", 0)
+    colour = "red" if cap and total > cap else "dim"
+    console.print(
+        f"[{colour}]tool schemas: {budget.get('native_tokens', 0)} native + "
+        f"{budget.get('mcp_tokens', 0)} plugin = {total} of {cap} tokens, "
+        f"re-sent every model call[/{colour}]"
+    )
+
+
+@mcp_app.command("add")
+def mcp_add(
+    name: str = typer.Argument(..., help="short handle for the plugin"),
+    command: list[str] = typer.Argument(..., help="the command that runs it"),
+    untrusted: bool = typer.Option(
+        False, "--untrusted", help="never let any of its actions auto-allow"
+    ),
+    env: list[str] = typer.Option(
+        None, "--env", help="environment VARIABLE NAME to pass through (repeatable)"
+    ),
+    describe: str = typer.Option("", "--describe", help="what this plugin is for"),
+    cwd: str = typer.Option("", "--cwd", help="directory to run it in"),
+) -> None:
+    """Install a plugin. This runs third-party code as you.
+
+    There is deliberately no tool for this. M.I.K.E.Y can use the plugins you
+    give it and cannot install, re-enable or widen one, so nothing it reads can
+    talk it into reaching further.
+    """
+    try:
+        server = _mcp_registry().add(
+            name,
+            list(command),
+            trust="untrusted" if untrusted else "default",
+            env_passthrough=tuple(env or ()),
+            cwd=cwd or None,
+            description=describe,
+        )
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1) from exc
+
+    env_line = (
+        f"\nenv passed through: {', '.join(server.env_passthrough)}"
+        if server.env_passthrough
+        else ""
+    )
+    console.print(
+        Panel(
+            f"[bold]{server.name}[/bold] -> {' '.join(server.command)}\n"
+            f"trust: {server.trust}{env_line}\n\n"
+            "[yellow]This plugin is third-party code. It runs as your user account, "
+            "with your network access, and it is NOT sandboxed[/yellow] - the "
+            "executor's workspace confinement and binary allowlist do not apply to "
+            "it.\nWhat does apply: every action goes through an approval card until "
+            "you say otherwise, everything it returns is treated as untrusted data "
+            "and can never authorize an action, and "
+            f"[bold]mikey mcp disable {server.name}[/bold] cuts it off immediately.\n"
+            "[dim]Real process isolation is Gen 8 work (docs/adr/ADR-002, 'Not "
+            "decided here').[/dim]",
+            title="plugin installed",
+            border_style="yellow",
+        )
+    )
+
+    state = _mcp_state()
+    mine = next((s for s in state.get("servers", []) if s["name"] == server.name), None)
+    if mine is None:
+        return
+    if mine.get("problem"):
+        console.print(f"[red]it did not start:[/red] {mine['problem']}")
+        console.print(
+            "[dim]it stays installed; fix the command and it connects on the next turn[/dim]"
+        )
+        return
+    console.print(
+        f"[green]connected[/green] - {len(mine['actions'])} action(s), "
+        f"{mine['tokens']} tokens resident ({mine['detail']} detail)"
+    )
+    _print_mcp_budget(state.get("budget", {}))
+
+
+@mcp_app.command("list")
+def mcp_list(
+    connect: bool = typer.Option(
+        True, "--connect/--no-connect", help="ask each plugin what it offers"
+    ),
+) -> None:
+    """Installed plugins, whether they work, and what they cost."""
+    state = _mcp_state(connect)
+    servers = state.get("servers", [])
+    if not servers:
+        console.print("[dim]no plugins installed. `mikey mcp add NAME -- COMMAND`[/dim]")
+        return
+    table = Table(show_header=True, header_style="bold", title="plugins")
+    table.add_column("plugin")
+    table.add_column("state")
+    table.add_column("actions", justify="right")
+    table.add_column("tokens", justify="right")
+    table.add_column("trust")
+    table.add_column("note")
+    for s in servers:
+        if not s["enabled"]:
+            shown = "[yellow]disabled[/yellow]"
+        elif "budget" in s.get("problem", ""):
+            # It connected and works; there is simply no room for its schema.
+            # Calling that "broken" would send someone debugging the plugin.
+            shown = "[yellow]not loaded[/yellow]"
+        elif s.get("problem"):
+            shown = "[red]broken[/red]"
+        elif s.get("actions"):
+            shown = "[green]connected[/green]"
+        else:
+            shown = "[dim]not connected[/dim]"
+        note = s.get("problem") or ""
+        if not note and s.get("detail") in ("brief", "names"):
+            note = f"schema shortened to fit the budget ({s['detail']})"
+        table.add_row(
+            s["name"],
+            shown,
+            str(len(s.get("actions", []))),
+            str(s.get("tokens", 0)),
+            "[yellow]untrusted[/yellow]" if s["trust"] == "untrusted" else s["trust"],
+            note,
+        )
+    console.print(table)
+    _print_mcp_budget(state.get("budget", {}))
+
+
+@mcp_app.command("tools")
+def mcp_tools() -> None:
+    """Every resident plugin action, what it costs, and whether it will ask."""
+    state = _mcp_state()
+    servers = [s for s in state.get("servers", []) if s.get("actions")]
+    if not servers:
+        console.print("[dim]no plugin is currently resident[/dim]")
+        _print_mcp_budget(state.get("budget", {}))
+        return
+    for s in servers:
+        rules = s.get("rules", {})
+        lines = []
+        for action in s["actions"]:
+            verdict = rules.get(action)
+            if s["trust"] == "untrusted":
+                mark = "[yellow]asks (untrusted plugin)[/yellow]"
+            elif verdict == "allow":
+                mark = "[green]runs without asking[/green]"
+            elif verdict == "deny":
+                mark = "[red]refused[/red]"
+            else:
+                mark = "[dim]asks[/dim]"
+            lines.append(f"  {action} - {mark}")
+        console.print(
+            Panel(
+                "\n".join(lines),
+                title=f"{s['name']} - {s['tokens']} tokens - {s['detail']} detail",
+                border_style="yellow" if s["trust"] == "untrusted" else "blue",
+            )
+        )
+    _print_mcp_budget(state.get("budget", {}))
+
+
+@mcp_app.command("disable")
+def mcp_disable(
+    name: str = typer.Argument(...),
+    reason: str = typer.Option("", "--reason"),
+) -> None:
+    """Cut a plugin off. Takes effect on the next turn; no restart needed."""
+    if not _mcp_registry().disable(name, reason):
+        console.print(f"[yellow]no enabled plugin called '{name}'[/yellow]")
+        raise typer.Exit(1)
+    console.print(f"[green]disabled[/green] {name} [dim](its process stops next turn)[/dim]")
+
+
+@mcp_app.command("enable")
+def mcp_enable(name: str = typer.Argument(...)) -> None:
+    """Turn a disabled plugin back on."""
+    if not _mcp_registry().enable(name):
+        console.print(f"[yellow]no disabled plugin called '{name}'[/yellow]")
+        raise typer.Exit(1)
+    console.print(f"[green]enabled[/green] {name}")
+
+
+@mcp_app.command("remove")
+def mcp_remove(name: str = typer.Argument(...)) -> None:
+    """Uninstall a plugin entirely."""
+    if not _mcp_registry().remove(name):
+        console.print(f"[yellow]no plugin called '{name}'[/yellow]")
+        raise typer.Exit(1)
+    console.print(f"[green]removed[/green] {name}")
+
+
+@mcp_app.command("allow")
+def mcp_allow(
+    server: str = typer.Argument(..., help="the plugin"),
+    action: str = typer.Argument(..., help="the action to stop asking about"),
+) -> None:
+    """Let one of a plugin's actions run without an approval card.
+
+    Only you can do this. A plugin's own description may *claim* an action is
+    read-only, and that claim is advisory - third-party input cannot authorize
+    anything, including its own privileges. A plugin added --untrusted ignores
+    this: it always asks.
+    """
+    from core.policy.engine import Decision
+
+    registry = _mcp_registry()
+    registry.set_rule(server, action, Decision.ALLOW)
+    found = registry.get(server)
+    if found is not None and found.is_untrusted:
+        console.print(
+            f"[yellow]recorded, but '{server}' is untrusted, so '{action}' will still "
+            "ask every time.[/yellow] Re-add it without --untrusted to change that."
+        )
+        return
+    console.print(f"[green]{server}:{action}[/green] runs without asking")
+
+
+@mcp_app.command("ask")
+def mcp_ask(
+    server: str = typer.Argument(...),
+    action: str = typer.Argument(...),
+) -> None:
+    """Go back to confirming one of a plugin's actions."""
+    from core.policy.engine import Decision
+
+    _mcp_registry().set_rule(server, action, Decision.ASK)
+    console.print(f"[green]{server}:{action}[/green] asks again")
+
+
+@mcp_app.command("deny")
+def mcp_deny(
+    server: str = typer.Argument(...),
+    action: str = typer.Argument(...),
+) -> None:
+    """Refuse one of a plugin's actions outright, without a card."""
+    from core.policy.engine import Decision
+
+    _mcp_registry().set_rule(server, action, Decision.DENY)
+    console.print(f"[green]{server}:{action}[/green] is refused")
+
+
+def _plugin_regression_eval(adapter: Any, cases: list[Any], pace: float) -> None:
+    """E1 exit criterion 6: what do resident plugins cost the model's judgement?
+
+    Runs the golden set twice against the same model — native tools, then native
+    plus every resident plugin — and reports both. ADR-002's gate is that this
+    must not regress; if it does, the budget is too loose for the model serving.
+
+    Read the **per-category** numbers, not the headline. A weak model handed more
+    tools tends to stop calling tools at all, which makes the no-tool cases
+    (chat, reason) score *better* while the cases that need a specific tool fail.
+    That nets out to a flat total hiding a real collapse, which is exactly what
+    happened on llama3.2: `tool` went 100% to 25% while the overall rate rose.
+    """
+    import asyncio
+
+    from core.eval.reasoning import run_reasoning_eval
+    from core.events.store import EventStore
+    from core.mcp.manager import MCPManager
+    from core.mcp.registry import ServerRegistry
+    from core.orchestrator.tools import TOOLS
+    from core.storage.db import Database
+
+    async def go() -> None:
+        CONFIG.ensure_dirs()
+        registry = ServerRegistry(EventStore(Database(CONFIG.db_path)), CONFIG.device_id)
+        manager = MCPManager(
+            registry, token_budget=CONFIG.tool_schema_budget, native_tools=TOOLS
+        )
+        await manager.sync()
+        resident = manager.resident()
+        if not resident:
+            console.print(
+                "[yellow]no plugins are resident, so there is nothing to compare.[/yellow] "
+                "`mikey mcp add ...` first."
+            )
+            return
+        with_plugin_tools = [*TOOLS, *manager.schemas()]
+        cost = manager.cost()
+        actions = sum(len(c.actions) for c in resident)
+        console.print(
+            Panel(
+                f"{len(resident)} plugin(s), {actions} action(s)\n"
+                f"schemas the model sees: [bold]{len(TOOLS)}[/bold] native vs "
+                f"[bold]{len(with_plugin_tools)}[/bold] with plugins\n"
+                f"{cost['native_tokens']} native + {cost['mcp_tokens']} plugin = "
+                f"[bold]{cost['total_tokens']}[/bold] of {cost['budget_tokens']} tokens",
+                title="what is resident",
+                border_style="blue",
+            )
+        )
+
+        console.print("[dim]run 1/2 — native tools only…[/dim]")
+        bare = await run_reasoning_eval(adapter, cases, tools=TOOLS, pace_s=pace)
+        console.print("[dim]run 2/2 — native + plugins…[/dim]")
+        loaded = await run_reasoning_eval(
+            adapter, cases, tools=with_plugin_tools, pace_s=pace
+        )
+        await manager.close()
+
+        if not (bare.conclusive and loaded.conclusive):
+            console.print(
+                Panel(
+                    "[bold yellow]INCONCLUSIVE[/bold yellow] — too few cases were "
+                    "answered to compare. A rate limit must not read as a quality "
+                    "number in either direction.",
+                    border_style="yellow",
+                )
+            )
+            return
+
+        delta = loaded.pass_rate - bare.pass_rate
+        table = Table(show_header=True, header_style="bold", title="plugins resident vs not")
+        table.add_column("")
+        table.add_column("overall", justify="right")
+        for category in sorted(bare.by_category):
+            table.add_column(category, justify="right")
+        for label, report in (("native only", bare), ("with plugins", loaded)):
+            table.add_row(
+                label,
+                f"{report.pass_rate:.0%}",
+                *[f"{report.by_category.get(c, 0.0):.0%}" for c in sorted(bare.by_category)],
+            )
+        console.print(table)
+
+        failed_bare = {r.id for r in bare.results if not r.passed and not r.error}
+        failed_loaded = {r.id for r in loaded.results if not r.passed and not r.error}
+        regressed = sorted(failed_loaded - failed_bare)
+        # The gate is per-category, not the headline: see this function's docstring.
+        tool_bare = bare.by_category.get("tool", 0.0)
+        tool_loaded = loaded.by_category.get("tool", 0.0)
+        tool_lost = tool_loaded < tool_bare
+
+        if tool_lost or delta < -0.05:
+            verdict = (
+                f"[bold red]REGRESSED[/bold red] — tool selection "
+                f"{tool_bare:.0%} -> {tool_loaded:.0%}. "
+                "The budget is too loose for this model: lower "
+                "MIKEY_TOOL_SCHEMA_BUDGET, keep fewer plugins resident, or serve a "
+                "stronger model."
+            )
+            border = "red"
+        else:
+            verdict = (
+                "[bold green]HELD[/bold green] — having the plugins available did "
+                "not cost this model its judgement."
+            )
+            border = "green"
+        console.print(
+            Panel(
+                f"{verdict}\n"
+                f"overall {bare.pass_rate:.0%} -> {loaded.pass_rate:.0%} ({delta:+.0%})\n"
+                + (f"[dim]regressed: {', '.join(regressed)}[/dim]\n" if regressed else "")
+                + f"[dim]{len(cases)} cases. A small set and a weak model make the "
+                "overall figure noisy; the per-category row is the signal.[/dim]",
+                title="criterion 6",
+                border_style=border,
+            )
+        )
+
+    asyncio.run(go())
+
+
+@app.command()
+def voices(
+    lang: str = typer.Option(
+        "", "--lang", help="only voices for this language code, e.g. en, hi, de"
+    ),
+    every: bool = typer.Option(
+        False, "--all", help="every language (322 voices), not just the ones M.I.K.E.Y speaks"
+    ),
+    try_voice: str = typer.Option(
+        "", "--try", help="speak a sample line through this voice so you can hear it"
+    ),
+    say: str = typer.Option("", "--say", help="what the sample should say"),
+) -> None:
+    """Which voices M.I.K.E.Y could speak with, and what each one sounds like.
+
+    Two kinds. **Local** voices are the ones Windows already has: offline,
+    private, and they sound like a satnav. **Neural** voices are Microsoft's,
+    reached over the network with no account and no API key — they sound like a
+    person, and using one means the text of every spoken reply is sent to
+    Microsoft, which is why a Tier-0 turn always falls back to the local voice.
+
+    Pick one by setting MIKEY_VOICE_NAME to its id, and MIKEY_VOICE to `local`
+    or `edge` to say which kind you want.
+    """
+    from core.voice.synth import SynthUnavailable, edge_voices, local_voices
+
+    if try_voice:
+        _preview_voice(try_voice, say)
+        return
+
+    languages: tuple[str, ...] = ()
+    if lang:
+        languages = (lang.lower(),)
+    elif not every:
+        from core.voice.synth import EDGE_VOICES
+
+        # The languages M.I.K.E.Y actually speaks, plus whatever you write in.
+        languages = tuple({*EDGE_VOICES, CONFIG.written_language})
+
+    current = CONFIG.voice_name
+    console.print(
+        Panel(
+            f"MIKEY_VOICE: [bold]{CONFIG.voice_synth}[/bold]"
+            + ("  [dim](offline, private, robotic)[/dim]" if CONFIG.voice_synth == "local" else "")
+            + ("  [dim](neural — sends the spoken text to Microsoft)[/dim]" if CONFIG.voice_synth == "edge" else "")
+            + ("  [dim](silent — text only)[/dim]" if CONFIG.voice_synth == "off" else "")
+            + "\nMIKEY_VOICE_NAME: "
+            + (f"[bold]{current}[/bold]" if current else "[dim]unset — using the default[/dim]")
+            + "\n[dim]hear one: mikey voices --try <id>[/dim]",
+            title="your voice now",
+            border_style="cyan",
+        )
+    )
+
+    # Asked for once: `local_voices()` shells out to PowerShell, so calling it
+    # again just to report "but there are some" would double the command's cost.
+    installed = local_voices()
+    local = [v for v in installed if not languages or v.language in languages]
+    if local:
+        table = Table(show_header=True, header_style="bold", title="local voices (on this machine)")
+        table.add_column("id")
+        table.add_column("locale")
+        table.add_column("gender")
+        table.add_column("")
+        for v in local:
+            table.add_row(
+                v.id, v.locale, v.gender, "[green]<- current[/green]" if v.id == current else ""
+            )
+        console.print(table)
+    elif installed:
+        # There are local voices, just none for what was asked for. Saying "none
+        # on this machine" would send someone installing voices they already have.
+        console.print(
+            f"[dim]none of this machine's {len(installed)} local voice(s) speak "
+            f"{lang or ', '.join(sorted(languages))}[/dim]"
+        )
+    else:
+        console.print("[dim]no local speech voices found on this machine[/dim]")
+
+    try:
+        neural = edge_voices(languages)
+    except SynthUnavailable as exc:
+        # Not fatal and not an empty list: there are hundreds and we could not see
+        # them, which is a different fact from there being none.
+        console.print(f"[yellow]could not list neural voices:[/yellow] {exc}")
+        return
+
+    if not neural:
+        console.print(f"[dim]no neural voices for '{lang or ', '.join(languages)}'[/dim]")
+        return
+
+    default = _default_voice_for(languages)
+    table = Table(
+        show_header=True,
+        header_style="bold",
+        title=f"neural voices ({len(neural)}) — free, no key, sends the text",
+    )
+    table.add_column("id")
+    table.add_column("locale")
+    table.add_column("gender")
+    table.add_column("sounds")
+    table.add_column("")
+    for v in sorted(neural, key=lambda v: (v.locale, v.id)):
+        mark = ""
+        if v.id == current:
+            mark = "[green]<- current[/green]"
+        elif not current and v.id == default:
+            mark = "[dim]<- default[/dim]"
+        table.add_row(v.id, v.locale, v.gender, ", ".join(v.traits), mark)
+    console.print(table)
+    if not every and not lang:
+        console.print(
+            "[dim]showing the languages M.I.K.E.Y speaks. `--all` for every language, "
+            "`--lang de` for one.[/dim]"
+        )
+
+
+def _edge_fault_hint(fault: str) -> str:
+    """What to actually do about a neural-voice failure.
+
+    A 403 is not flakiness and retrying will never fix it: Microsoft signs these
+    requests with a `Sec-MS-GEC` token and now rejects version 1 outright, so any
+    edge-tts below 7.3.0 gets a 403 on every render, forever, while looking
+    perfectly configured. Telling someone to try again there sends them in a
+    circle — which is exactly what happened here before the cause was found.
+    """
+    if "403" in fault:
+        return (
+            "A 403 means the signed token Microsoft wants is a version it no longer "
+            "accepts — retrying will not help. Run `uv sync --extra voice` to pick "
+            "up edge-tts 7.3.1 or newer."
+        )
+    return (
+        "Microsoft's endpoint is intermittently unavailable, so this one is worth "
+        "retrying. The local voice always works offline."
+    )
+
+
+def _short_fault(exc: Exception) -> str:
+    """A voice failure, short enough to read.
+
+    edge-tts puts the whole signed websocket URL in its exception message —
+    three hundred characters of query string that tell the person nothing and
+    bury the one part that matters (the status code).
+    """
+    text = " ".join(str(exc).split())
+    cut = text.find(", url=")
+    if cut != -1:
+        text = text[:cut]
+    return text[:200]
+
+
+def _printable(text: str) -> str:
+    """`text` if this console can encode it, otherwise "".
+
+    M.I.K.E.Y's screen language is deliberately English even when it is speaking
+    Hindi, and this is one of the reasons: a cp1252 console raises mid-render on
+    Devanagari. Printing the Hindi sample killed `mikey voices --try
+    hi-IN-MadhurNeural` with a UnicodeEncodeError, in the same way the approval
+    card's ASCII-only rule exists to prevent.
+    """
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        text.encode(encoding)
+    except (UnicodeEncodeError, LookupError):
+        return ""
+    return text
+
+
+def _default_voice_for(languages: tuple[str, ...]) -> str:
+    from core.voice.synth import DEFAULT_EDGE_VOICE, EDGE_VOICES
+
+    if len(languages) == 1:
+        return EDGE_VOICES.get(languages[0], DEFAULT_EDGE_VOICE)
+    return DEFAULT_EDGE_VOICE
+
+
+def _preview_voice(voice: str, say: str) -> None:
+    """Speak one sample line through `voice`, so a choice can be heard not guessed."""
+    from core.voice.play import AudioUnavailable, Player
+    from core.voice.synth import (
+        SAMPLES,
+        SynthUnavailable,
+        edge_voices,
+        local_voices,
+        preview_synth,
+    )
+
+    known = {v.id.lower(): v for v in local_voices()}
+    catalogue_read = True
+    if voice.lower() not in known:
+        try:
+            # Checked against the catalogue so a typo says "no such voice" rather
+            # than failing later inside a render with a protocol error.
+            known.update({v.id.lower(): v for v in edge_voices()})
+        except SynthUnavailable as exc:
+            # A catalogue we could not read is not evidence against the name. The
+            # endpoint is flaky, and refusing a perfectly good voice because the
+            # listing was down would be the wrong way round — so try it, and let
+            # the render be the thing that fails if it is really wrong.
+            catalogue_read = False
+            console.print(
+                f"[dim]couldn't check that name against the catalogue "
+                f"({str(exc).split(':')[0]}); trying it anyway[/dim]"
+            )
+    option = known.get(voice.lower())
+    if option is None and catalogue_read:
+        console.print(
+            f"[red]no voice called '{voice}'[/red] — `mikey voices` lists them "
+            "(ids look like 'en-GB-RyanNeural' or 'Microsoft Zira Desktop')"
+        )
+        raise typer.Exit(1)
+
+    synth, kind = preview_synth(option.id if option else voice)
+    language = option.language if option else "en"
+    text = say or (option.sample() if option else SAMPLES["en"])
+
+    if kind == "edge":
+        console.print(
+            "[dim]sending this sample to Microsoft to render it — a neural voice "
+            "works by sending the text. Nothing of yours is in it.[/dim]"
+        )
+    shown = _printable(text)
+    console.print(
+        f"[dim]{kind} voice[/dim] [bold]{option.id if option else voice}[/bold]: "
+        + (f'"{shown}"' if shown else f"(a {language} sample)")
+    )
+
+    try:
+        # Rendered as English on purpose: EdgeSynth pins whatever name it is given
+        # to "en", so this speaks with exactly the requested voice regardless of
+        # the language it is built for.
+        audio = synth.render(text, "en" if kind == "edge" else language)
+    except SynthUnavailable as exc:
+        fault = _short_fault(exc)
+        console.print(f"[red]that voice could not speak:[/red] {fault}")
+        if kind == "edge":
+            console.print(f"[dim]{_edge_fault_hint(fault)}[/dim]")
+        raise typer.Exit(1) from exc
+
+    try:
+        Player().play(audio)
+    except AudioUnavailable as exc:
+        console.print(f"[yellow]rendered {len(audio)} bytes but could not play it:[/yellow] {exc}")
+        raise typer.Exit(1) from exc
+
+    console.print(
+        f"[green]to keep it:[/green] $env:MIKEY_VOICE = \"{kind}\"; "
+        f'$env:MIKEY_VOICE_NAME = "{option.id if option else voice}"'
+    )
+
+
+def _doctor_voice() -> None:
+    """Whether the voice you configured can actually speak.
+
+    It renders one short line rather than reporting the setting, because the
+    setting was never the thing in doubt: a neural voice that 403s falls through
+    to the local one and succeeds, so M.I.K.E.Y keeps talking in a different
+    voice than you chose and nothing says so. Found exactly that way — a
+    persistent 403 from Microsoft's endpoint with MIKEY_VOICE=edge set.
+    """
+    if CONFIG.voice_synth == "off":
+        console.print(
+            Panel(
+                "MIKEY_VOICE is [bold]off[/bold] — replies are text only.\n"
+                "[dim]`local` for the offline Windows voice, `edge` for a neural one.[/dim]",
+                title="voice",
+                border_style="blue",
+            )
+        )
+        return
+
+    try:
+        from core.voice.synth import SynthUnavailable, make_synth
+    except ImportError:
+        console.print(
+            Panel(
+                "[yellow]the voice extra is not installed[/yellow] — "
+                "`uv sync --extra voice`",
+                title="voice",
+                border_style="yellow",
+            )
+        )
+        return
+
+    name = CONFIG.voice_name or "[dim](default)[/dim]"
+    tiered = make_synth(CONFIG.voice_synth, CONFIG.voice_name)
+    if tiered is None:
+        return
+
+    lines = [
+        f"MIKEY_VOICE: [bold]{CONFIG.voice_synth}[/bold]   "
+        f"MIKEY_VOICE_NAME: [bold]{name}[/bold]",
+    ]
+    border = "green"
+    works = True
+    try:
+        audio = tiered._preferred.render("Voice check.", "en")
+        lines.append(f"[green]speaks[/green] [dim]({len(audio)} bytes rendered)[/dim]")
+    except SynthUnavailable as exc:
+        border, works = "yellow", False
+        fault = _short_fault(exc)
+        lines.append(f"[red]cannot speak:[/red] {fault}")
+        if CONFIG.voice_synth == "edge":
+            lines.append(
+                "[yellow]Spoken replies will come out in the local Windows voice "
+                "instead[/yellow] — M.I.K.E.Y keeps talking, it just stops sounding "
+                "like what you chose."
+            )
+            lines.append(f"[dim]{_edge_fault_hint(fault)}[/dim]")
+    except Exception as exc:  # noqa: BLE001 — a check that fails is not a verdict
+        border, works = "yellow", False
+        lines.append(f"[yellow]could not check:[/yellow] {_short_fault(exc)}")
+
+    # Asked of whatever can actually speak, not of the voice table. Reporting
+    # "Hindi: yes" off a configured-but-unreachable neural voice would be the
+    # same silent-downgrade lie this panel exists to expose.
+    hindi = tiered.speaks("hi", private=not works)
+    if hindi:
+        lines.append("[green]Hindi: yes[/green]")
+    elif works:
+        lines.append("[dim]Hindi: no[/dim] — needs a neural voice (MIKEY_VOICE=edge)")
+    else:
+        lines.append(
+            "[yellow]Hindi: not while the neural voice is down[/yellow] — "
+            "this machine's local voices are English only"
+        )
+    lines.append("[dim]see your options: mikey voices[/dim]")
+    console.print(Panel("\n".join(lines), title="voice", border_style=border))

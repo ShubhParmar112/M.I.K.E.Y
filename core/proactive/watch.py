@@ -17,7 +17,7 @@ from core.events.schema import EventType, now
 from core.events.store import EventStore
 from core.missions.store import MissionStore
 from core.proactive.nudge import Nudge, NudgeStore
-from core.proactive.rules import MissionGlance, World, evaluate
+from core.proactive.rules import AUTH_WINDOW, MissionGlance, World, evaluate
 
 # How many recent model calls to look at when asking "are we degraded right now?".
 # Small enough to reflect the last few minutes rather than the day.
@@ -71,8 +71,11 @@ class Sentinel:
         ]
 
         local, total = self._recent_serving()
+        failures, peers = self._auth_failures(at)
         return World(
             at=at,
+            auth_failures=failures,
+            auth_failure_peers=peers,
             cloud_providers=available_cloud_providers(),
             provider_pressure=pressure,
             spend_fraction=spend.fraction,
@@ -101,6 +104,25 @@ class Sentinel:
             if ev.payload.get("mission_id") == mission_id:
                 latest = ev.ts if latest is None else max(latest, ev.ts)
         return latest
+
+    def _auth_failures(self, at: datetime) -> tuple[int, tuple[str, ...]]:
+        """Refused gateway requests in the recent window, and who they came from.
+
+        Each event carries an `attempts` count because the gateway throttles how
+        often it writes them (an append-only log must not be floodable), so the
+        total is a sum of those counts rather than a row count.
+        """
+        since = at - AUTH_WINDOW
+        total = 0
+        peers: list[str] = []
+        for ev in self._events.recent(types=[EventType.AUTH_FAILURE.value], limit=500):
+            if ev.ts < since:
+                continue
+            total += int(ev.payload.get("attempts", 1) or 1)
+            peer = str(ev.payload.get("peer", "") or "")
+            if peer and peer not in peers:
+                peers.append(peer)
+        return total, tuple(peers)
 
     def _recent_serving(self) -> tuple[int, int]:
         """(local calls, total calls) among the last few model calls.

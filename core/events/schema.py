@@ -54,6 +54,22 @@ class EventType(StrEnum):
     NUDGE_DELIVERED = "proactive.nudge.delivered"  # ...and when it got said, or was dropped
     PROJECT_REGISTERED = "reach.project.registered"  # a directory the user opened up
     PROJECT_FORGOTTEN = "reach.project.forgotten"  # ...and closed again
+    # Gateway access (E0). The gateway stopped being unreachable-by-default when it
+    # learned to bind to the network, so who knocks is now worth recording: a
+    # rejected request is the first and often only sign of something on the network
+    # trying the door.
+    AUTH_FAILURE = "gateway.auth.failure"
+    AUTH_TOKEN_CREATED = "gateway.auth.token.created"  # a bearer token was minted
+    DEVICE_ENROLLED = "gateway.device.enrolled"  # a phone got its own token
+    DEVICE_REVOKED = "gateway.device.revoked"  # ...and lost it again
+    # MCP plugins (E1). Installing one is a human act with real consequence — it is
+    # third-party code running as you — so the install, the kill switch and every
+    # per-action rule are events, reconstructable like everything else.
+    MCP_SERVER_ADDED = "mcp.server.added"
+    MCP_SERVER_REMOVED = "mcp.server.removed"
+    MCP_SERVER_DISABLED = "mcp.server.disabled"  # the kill switch
+    MCP_SERVER_ENABLED = "mcp.server.enabled"
+    MCP_RULE_SET = "mcp.rule.set"  # a human granting or withdrawing an action
 
 
 class Provenance(BaseModel):

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from core.events.schema import Event, EventType, Provenance, Tier
+from core.ingest.personal import CALENDAR, MAIL, read_items
 from core.memory.store import MemoryStore
 
 TEXT_EXTENSIONS = {".txt", ".md", ".markdown", ".py", ".json", ".toml", ".yaml", ".yml", ".csv"}
@@ -72,6 +73,18 @@ class FileIngestor:
         already_ingested: list[str] = []
         chunks_total = 0
         for f in files:
+            if f.suffix.lower() in CALENDAR | MAIL:
+                # Checked item by item, not by path: the next export has the same name.
+                try:
+                    written, unreadable = self._ingest_items(f, force)
+                except OSError as exc:
+                    skipped.append(f"{f.name} ({exc})")
+                    continue
+                if unreadable:
+                    skipped.append(f"{unreadable} unreadable in {f.name}")
+                (ingested if written else already_ingested).append(f.name)
+                chunks_total += written
+                continue
             if str(f) in already:  # already in memory — don't duplicate it
                 already_ingested.append(f.name)
                 continue
@@ -118,3 +131,53 @@ class FileIngestor:
             "skipped": skipped[:20],
             "already_ingested": already_ingested[:20],
         }
+
+    def _ingest_items(self, f: Path, force: bool) -> tuple[int, int]:
+        """Record a calendar or mail export; returns (chunks written, unreadable items)."""
+        kinds = [EventType.INGEST_DOCUMENT.value]
+        log = self._memory.events
+        ever = {
+            e.payload.get("item")
+            for e in log.recent(types=kinds, limit=1_000_000, include_forgotten=True)
+        }
+        live: dict[str, list[Event]] = {}
+        for e in log.recent(types=kinds, limit=1_000_000):
+            if e.payload.get("item"):
+                live.setdefault(e.payload["item"], []).append(e)
+        kind = "calendar" if f.suffix.lower() in CALENDAR else "mail"
+        written = unreadable = 0
+        for item in read_items(f):
+            if item is None:
+                unreadable += 1
+                continue
+            old = live.get(item.key, [])
+            # The count catches an import that was cut off in the middle of an item.
+            if old and (
+                old[0].payload["digest"] == item.digest
+                and len(old) == old[0].payload["total_chunks"]
+            ):
+                continue
+            if not old and item.key in ever and not force:
+                continue  # you asked for this one to be forgotten
+            chunks = chunk_text(item.text)
+            # New first, then retire the old: a crash between leaves both, never neither.
+            live[item.key] = [
+                self._memory.record(
+                    Event(
+                        type=EventType.INGEST_DOCUMENT.value,
+                        device=self._device_id,
+                        tier=Tier.T0,  # your mail and diary stay on this machine
+                        provenance=Provenance(source=f"connector:{kind}:{f.name}", trusted=False),
+                        payload={
+                            "text": chunk, "file": str(f), "chunk": i,
+                            "total_chunks": len(chunks), "item": item.key, "digest": item.digest,
+                        },
+                    )
+                )
+                for i, chunk in enumerate(chunks)
+            ]
+            ever.add(item.key)
+            for e in old:
+                self._memory.forget(e.id, reason="replaced by a newer export")
+            written += len(chunks)
+        return written, unreadable

@@ -29,7 +29,7 @@ from typing import Any, ClassVar
 import httpx
 
 from core.events.schema import ulid
-from core.models.degeneration import collapse_score, is_degenerate, trim_restart
+from core.models.degeneration import clean_reply, recover_collapse
 from core.models.gateway import ChatMessage, ModelResponse, ModelUnavailable, ToolCall
 
 # The local fallback is a weak 3B model that hallucinates, so it's worth waiting
@@ -240,13 +240,11 @@ class OpenAICompatAdapter:
         async with httpx.AsyncClient(
             timeout=120.0, transport=self._transport
         ) as client:
-            answer = self._clean(self._parse(await self._post(client, body)))
+            answer = clean_reply(self._parse(await self._post(client, body)))
+            if not self._resample:
+                return answer
 
-            # A reply that collapsed into a repetition loop is a failed generation,
-            # not an answer — re-sample it once with anti-repetition settings rather
-            # than handing the user a paragraph of self-negating text. Only for final
-            # text answers: a tool call is structured output, judged by the API.
-            if self._resample and not answer.tool_calls and is_degenerate(answer.text):
+            async def resample() -> ModelResponse:
                 retry_body = dict(body)
                 retry_body["temperature"] = RESAMPLE_TEMPERATURE
                 if self.supports_penalties:
@@ -254,34 +252,9 @@ class OpenAICompatAdapter:
                     retry_body["presence_penalty"] = RESAMPLE_PRESENCE_PENALTY
                 if "tools" in retry_body:
                     retry_body["tool_choice"] = "none"  # we know this turn ends in prose
-                try:
-                    second = self._clean(self._parse(await self._post(client, retry_body)))
-                except (ModelUnavailable, RuntimeError):
-                    # Nothing better on offer; a repetitive answer still beats
-                    # failing the turn outright.
-                    answer.notes.append("collapsed reply; re-sample unavailable")
-                    return answer
-                # Keep whichever is less repetitive — a re-sample can collapse too.
-                better = min((second, answer), key=lambda r: collapse_score(r.text))
-                better.notes.append(
-                    "re-sampled after repetition collapse "
-                    f"({collapse_score(answer.text):.2f} -> {collapse_score(second.text):.2f})"
-                )
-                return better
-            return answer
+                return self._parse(await self._post(client, retry_body))
 
-    def _clean(self, resp: ModelResponse) -> ModelResponse:
-        """Drop a trailing restart — the reply finished an answer and then began
-        hunting for another one. Applied before the collapse check, since cutting the
-        runaway tail often makes the surviving answer perfectly good and saves a
-        needless re-sample."""
-        if resp.tool_calls:
-            return resp  # structured output; not prose to trim
-        trimmed, cut = trim_restart(resp.text)
-        if cut:
-            resp.text = trimmed
-            resp.notes.append("trimmed a restart after the answer was already given")
-        return resp
+            return await recover_collapse(answer, resample)
 
     async def _post(self, client: httpx.AsyncClient, body: dict[str, Any]) -> dict[str, Any]:
         """One completion, with the two retry policies this API needs.

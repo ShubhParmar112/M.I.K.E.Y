@@ -7,9 +7,15 @@ from typing import Any
 
 import httpx
 
+from core.models.degeneration import clean_reply, recover_collapse
 from core.models.gateway import ChatMessage, ModelResponse, ModelUnavailable, ToolCall
 from core.events.schema import ulid
 
+
+# Re-sample settings for a reply that collapsed into a repetition loop: warmer, and
+# with repetition costlier, than the normal call that just looped.
+RESAMPLE_TEMPERATURE = 0.7
+RESAMPLE_REPEAT_PENALTY = 1.3
 
 # Models pulled on this machine, cached for the life of the process. Asking
 # Ollama is a localhost round-trip; asking it once per adapter build is free,
@@ -74,6 +80,7 @@ class OllamaAdapter:
         num_predict: int = 512,
         temperature: float = 0.3,
         repeat_penalty: float = 1.15,
+        num_ctx: int = 12288,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._model = resolve_model(self._base_url, model)
@@ -81,6 +88,7 @@ class OllamaAdapter:
         self._keep_alive = keep_alive  # keep the model resident: no ~77s cold reloads
         self._num_predict = num_predict  # cap the reply so a local turn stays snappy
         self._temperature = temperature
+        self._num_ctx = num_ctx
         # A small local model loops far more readily than the cloud one, and here we
         # can ask the runtime to prevent it outright rather than detect it after the
         # fact. >1.0 makes repeating a recent token progressively costlier.
@@ -116,6 +124,9 @@ class OllamaAdapter:
                 "num_predict": self._num_predict,
                 "temperature": self._temperature,
                 "repeat_penalty": self._repeat_penalty,
+                # Without this Ollama picks its own window (4096 on a small GPU)
+                # and silently drops whatever does not fit.
+                "num_ctx": self._num_ctx,
             },
         }
         if tools:
@@ -131,6 +142,21 @@ class OllamaAdapter:
                 for t in tools
             ]
 
+        answer = clean_reply(await self._post(body))
+
+        async def resample() -> ModelResponse:
+            retry_body = dict(body)
+            retry_body.pop("tools", None)  # we know this turn ends in prose
+            retry_body["options"] = {
+                **body["options"],
+                "temperature": RESAMPLE_TEMPERATURE,
+                "repeat_penalty": RESAMPLE_REPEAT_PENALTY,
+            }
+            return await self._post(retry_body)
+
+        return await recover_collapse(answer, resample)
+
+    async def _post(self, body: dict[str, Any]) -> ModelResponse:
         async with httpx.AsyncClient(timeout=300.0, transport=self._transport) as client:
             try:
                 resp = await client.post(f"{self._base_url}/api/chat", json=body)

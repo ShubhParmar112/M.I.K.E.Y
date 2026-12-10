@@ -30,6 +30,9 @@ loop — "It is not 7. It is not 12. It is not 7." — where no single sentence 
 from __future__ import annotations
 
 import re
+from collections.abc import Awaitable, Callable
+
+from core.models.gateway import ModelResponse
 
 _WORD_RE = re.compile(r"[\w']+")
 _SENTENCE_SPLIT = re.compile(r"[.!?;\n]+")
@@ -212,3 +215,40 @@ def is_degenerate(text: str, threshold: float = DEFAULT_THRESHOLD) -> bool:
     if "```" in text:
         return False
     return collapse_score(text) >= threshold
+
+
+def clean_reply(resp: ModelResponse) -> ModelResponse:
+    """Drop a trailing restart — the reply finished an answer and then began
+    hunting for another one. Applied before the collapse check, since cutting the
+    runaway tail often makes the surviving answer perfectly good and saves a
+    needless re-sample."""
+    if resp.tool_calls:
+        return resp  # structured output; not prose to trim
+    trimmed, cut = trim_restart(resp.text)
+    if cut:
+        resp.text = trimmed
+        resp.notes.append("trimmed a restart after the answer was already given")
+    return resp
+
+
+async def recover_collapse(
+    answer: ModelResponse, resample: Callable[[], Awaitable[ModelResponse]]
+) -> ModelResponse:
+    """Re-sample a cleaned reply once if it collapsed into a repetition loop.
+
+    A collapse is a failed generation, not an answer, so it is not handed to the
+    user as one. Only for final text: a tool call is structured output."""
+    if answer.tool_calls or not is_degenerate(answer.text):
+        return answer
+    try:
+        second = clean_reply(await resample())
+    except Exception:  # noqa: BLE001 — a repetitive answer still beats a failed turn
+        answer.notes.append("collapsed reply; re-sample unavailable")
+        return answer
+    # Keep whichever is less repetitive — a re-sample can collapse too.
+    better = min((second, answer), key=lambda r: collapse_score(r.text))
+    better.notes.append(
+        "re-sampled after repetition collapse "
+        f"({collapse_score(answer.text):.2f} -> {collapse_score(second.text):.2f})"
+    )
+    return better

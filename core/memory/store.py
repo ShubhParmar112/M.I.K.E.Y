@@ -19,6 +19,7 @@ from typing import Any, Protocol
 
 from core.events.schema import Event, EventType, Provenance, Tier, now
 from core.events.store import EventStore
+from core.memory import graph
 from core.models.gateway import ModelUnavailable
 from core.storage.db import Database
 
@@ -89,6 +90,7 @@ class MemoryHit:
     text: str
     rank: float
     kind: str = "memory"  # tier: fact | episode | document | message (set on recall)
+    private: bool = False  # Tier-0 at source: must not reach a cloud model (set on recall)
 
 
 @dataclass
@@ -110,6 +112,22 @@ class MemoryStore:
         self._db = db
         self._events = events
         self._embedder = embedder  # None → keyword-only retrieval
+        self._backfill_graph()
+
+    def _backfill_graph(self) -> None:
+        """Fill the graph for memories recorded before it existed."""
+        if self._db.conn.execute("SELECT 1 FROM graph_mentions LIMIT 1").fetchone():
+            return
+        rows = self._db.conn.execute("SELECT event_id, text FROM memory_fts").fetchall()
+        with self._db.conn as conn:
+            for r in rows:
+                graph.project(conn, r["event_id"], r["text"])
+
+    def related(self, name: str, limit: int = 20) -> dict[str, Any] | None:
+        return graph.related(self._db.conn, name, limit)
+
+    def entities(self, limit: int = 30) -> list[dict[str, Any]]:
+        return graph.top(self._db.conn, limit)
 
     @property
     def events(self) -> EventStore:
@@ -138,6 +156,7 @@ class MemoryStore:
                     text,
                 ),
             )
+            graph.project(conn, event.id, text)
 
     # ---- read path: keyword (BM25) + semantic (vectors), fused ----
 
@@ -168,17 +187,19 @@ class MemoryStore:
         return self._rrf_merge(keyword, semantic, k)
 
     def _label_tiers(self, hits: list[MemoryHit]) -> None:
-        """Set each hit's tier from its source event type (one query)."""
+        """Set each hit's memory tier and privacy from its source event (one query)."""
         ids = [h.event_id for h in hits]
         if not ids:
             return
         marks = ",".join("?" * len(ids))
         rows = self._db.conn.execute(
-            f"SELECT id, type FROM events WHERE id IN ({marks})", tuple(ids)
+            f"SELECT id, type, tier FROM events WHERE id IN ({marks})", tuple(ids)
         ).fetchall()
         tier = {r["id"]: _TIER_BY_TYPE.get(r["type"], "memory") for r in rows}
+        private = {r["id"] for r in rows if r["tier"] == Tier.T0.value}
         for h in hits:
             h.kind = tier.get(h.event_id, "memory")
+            h.private = h.event_id in private
 
     def _keyword_recall(
         self, query: str, k: int = 6, exclude_ids: set[str] | None = None
@@ -324,16 +345,18 @@ class MemoryStore:
         tier: Tier = Tier.T1,
         device: str = "dev_desktop_1",
         turn_ids: list[str] | None = None,
+        trusted: bool = True,
     ) -> Event:
         """Record an episodic memory — a summary of what happened in a session.
         Provenance is `agent` (M.I.K.E.Y wrote it); tier mirrors the session's most
-        sensitive turn so a private session's summary stays on-device too."""
+        sensitive turn so a private session's summary stays on-device too, and
+        `trusted` is False when any summarized message was untrusted."""
         return self.record(
             Event(
                 type=EventType.MEMORY_EPISODE.value,
                 device=device,
                 tier=tier,
-                provenance=Provenance(source="agent", trusted=True),
+                provenance=Provenance(source="agent", trusted=trusted),
                 payload={"text": summary, "session_id": session_id, "turns": turn_ids or []},
             )
         )
@@ -408,6 +431,16 @@ class MemoryStore:
     # ---- forgetting: tombstone + purge projections + verify ----
 
     def forget(self, event_id: str, reason: str = "user request") -> dict[str, Any]:
+        # Only memories. A tombstone hides an event from every registry built on the
+        # log, so "forgetting" a device's revocation would hand its access back.
+        row = self._db.conn.execute(
+            "SELECT type FROM events WHERE id = ?", (event_id,)
+        ).fetchone()
+        if row is not None and row["type"] not in PROJECTED_TYPES:
+            return {
+                "event_id": event_id, "tombstoned": False,
+                "projection_purged": False, "verified": False,
+            }
         with self._db.conn as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO tombstones (event_id, ts, reason) VALUES (?, ?, ?)",
@@ -415,9 +448,13 @@ class MemoryStore:
             )
             conn.execute("DELETE FROM memory_fts WHERE event_id = ?", (event_id,))
             conn.execute("DELETE FROM memory_vectors WHERE event_id = ?", (event_id,))
-        remaining = self._db.conn.execute(
-            "SELECT COUNT(*) AS n FROM memory_fts WHERE event_id = ?", (event_id,)
-        ).fetchone()["n"]
+            conn.execute("DELETE FROM graph_mentions WHERE event_id = ?", (event_id,))
+        remaining = sum(
+            self._db.conn.execute(
+                f"SELECT COUNT(*) AS n FROM {table} WHERE event_id = ?", (event_id,)
+            ).fetchone()["n"]
+            for table in ("memory_fts", "memory_vectors", "graph_mentions")
+        )
         return {
             "event_id": event_id,
             "tombstoned": True,
@@ -430,6 +467,7 @@ class MemoryStore:
     def reindex(self) -> int:
         with self._db.conn as conn:
             conn.execute("DELETE FROM memory_fts")
+            conn.execute("DELETE FROM graph_mentions")
         count = 0
         for event in self._events.recent(types=list(PROJECTED_TYPES), limit=1_000_000):
             self._project(event)

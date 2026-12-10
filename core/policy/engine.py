@@ -11,7 +11,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import Any, Protocol
 
 from core.events.schema import now
 from core.storage.db import Database
@@ -30,6 +30,10 @@ class ActionRequest:
     turn_id: str
     session_id: str
     tainted: bool = False  # derived from untrusted content (web, ingested docs)
+    #: For a plugin call, the server it belongs to as the registry spells it. The
+    #: orchestrator resolves it, because the model-facing tool name flattens
+    #: punctuation and is not reliably reversible.
+    mcp_server: str = ""
 
 
 @dataclass(frozen=True)
@@ -94,6 +98,26 @@ ACTION_RULES: dict[str, dict[str, Decision]] = {
 TAINT_SAFE_TOOLS = {"memory_recall"}
 
 
+#: What a plugin tool name looks like to this module. Kept as a literal rather
+#: than imported from `core.mcp` so the policy engine never depends on the thing
+#: it is policing.
+MCP_TOOL_PREFIX = "mcp_"
+
+
+class McpPolicy(Protocol):
+    """What the policy engine needs to know about a plugin.
+
+    Declared here, satisfied by `core.mcp.manager.MCPManager`, so the dependency
+    points from the plugin layer towards policy and never the other way.
+    """
+
+    def decision_for(self, server: str, action: str) -> Decision | None:
+        """The verdict a *human* authored for this action, if any."""
+        ...
+
+    def is_untrusted(self, server: str) -> bool: ...
+
+
 def base_decision(tool: str, args: dict[str, Any]) -> Decision | None:
     """The rule-table verdict for an action, before taint and grants are applied.
     None means "no rule" — which the caller turns into a denial."""
@@ -103,13 +127,75 @@ def base_decision(tool: str, args: dict[str, Any]) -> Decision | None:
     return RULES.get(tool)
 
 
+def mcp_decision(
+    tool: str, args: dict[str, Any], mcp: McpPolicy | None, server: str
+) -> tuple[Decision, str]:
+    """The verdict for a plugin action, and why.
+
+    Three rules, in this order:
+
+    1. **A plugin with no policy source is denied.** A tool call naming a plugin
+       when no plugin layer is wired is not a plugin call; it is a model
+       inventing a tool name.
+    2. **The default is ASK, never ALLOW** (ADR-002 §4). This is a deliberate
+       relaxation of the native rule, where an unknown tool is DENIED: a plugin
+       got here because a human ran `mikey mcp add`, and that install *is* the
+       allowlist act. What it is not is consent to each action, so every action
+       with no human-authored rule comes back to the person.
+    3. **Untrusted is a ceiling.** A plugin marked untrusted can never reach
+       auto-allow, whatever rule exists and whatever the server claims about
+       itself. Its own manifest is third-party input and cannot grant its own
+       privileges (02 §3).
+    """
+    if mcp is None:
+        return Decision.DENY, f"'{tool}' is not a known tool"
+    action = str(args.get("action", "")).strip()
+    if not action:
+        return Decision.ASK, f"plugin '{server}' was called without an action"
+    authored = mcp.decision_for(server, action)
+    if mcp.is_untrusted(server):
+        if authored is Decision.DENY:
+            return Decision.DENY, f"'{server}:{action}' is denied by rule"
+        # Clamped, and said plainly: a person who wrote an allow rule and sees
+        # a card anyway needs to know which of the two reasons is in force.
+        return Decision.ASK, f"plugin '{server}' is untrusted — every action is confirmed"
+    if authored is None:
+        return Decision.ASK, f"no rule for '{server}:{action}' yet"
+    return authored, f"rule for '{server}:{action}'"
+
+
 class PolicyEngine:
-    def __init__(self, db: Database) -> None:
+    def __init__(self, db: Database, mcp: McpPolicy | None = None) -> None:
         self._db = db
         # session_id -> set of action signatures granted for the session
         self._session_grants: dict[str, set[str]] = {}
+        # Where plugin verdicts come from. None means no plugin layer is wired,
+        # and a plugin tool call is then simply an unknown tool.
+        self._mcp = mcp
 
     def evaluate(self, req: ActionRequest) -> PolicyResult:
+        if req.tool.startswith(MCP_TOOL_PREFIX):
+            base, why = mcp_decision(req.tool, req.args, self._mcp, req.mcp_server)
+            via_grant = False
+            if base is Decision.ASK and self._signature(req) in self._session_grants.get(
+                req.session_id, set()
+            ):
+                # "Approve for this session" has to work for plugin actions too,
+                # or every one of them asks every time and the card becomes
+                # something people dismiss without reading. The grant names the
+                # action, so it covers `web:navigate` and not `web:click`.
+                base, why, via_grant = Decision.ALLOW, "standing session grant", True
+            if base is Decision.ALLOW and req.tainted:
+                # Same rule as everything else: untrusted input may inform an
+                # action but never authorize one.
+                base, why, via_grant = (
+                    Decision.ASK,
+                    "input derived from untrusted content",
+                    False,
+                )
+            result = PolicyResult(base, why, via_session_grant=via_grant)
+            self._audit("policy", req, result.decision.value, result.reason)
+            return result
         base = base_decision(req.tool, req.args)
         if base is None:
             what = (
@@ -145,8 +231,22 @@ class PolicyEngine:
     def record_auto_denial(self, req: ActionRequest) -> None:
         self._audit("policy", req, "deny", "auto-denied: repeat of user-denied action")
 
-    def record_user_decision(self, req: ActionRequest, approved: bool) -> None:
-        self._audit("user", req, "approved" if approved else "denied", "explicit user decision")
+    def record_user_decision(
+        self, req: ActionRequest, approved: bool, client: str = "unknown"
+    ) -> None:
+        """An explicit decision, attributed to the surface that made it.
+
+        The actor is `user:<client>` — `user:cli`, `user:phone`, `user:timeout` —
+        because the gateway can now be reached from more than one device, and an
+        audit row reading only "user" would be unable to distinguish the person at
+        the keyboard from anything else holding the token (E0, docs/06 §2.3).
+        """
+        self._audit(
+            f"user:{client}",
+            req,
+            "approved" if approved else "denied",
+            "explicit user decision",
+        )
 
     @staticmethod
     def _signature(req: ActionRequest) -> str:
@@ -155,20 +255,28 @@ class PolicyEngine:
         if req.tool == "run_command":
             argv = req.args.get("command") or []
             return f"run_command:{argv[0] if argv else '?'}"
-        if req.tool in ACTION_RULES:
+        if req.tool in ACTION_RULES or req.tool.startswith(MCP_TOOL_PREFIX):
             # A grant has to name the action too. "Approve git for this session"
-            # after reading a status must not quietly cover a push.
+            # after reading a status must not quietly cover a push — and the same
+            # goes for a plugin: approving `playwright:navigate` once is not
+            # consent to `playwright:click` for the rest of the session.
             return f"{req.tool}:{str(req.args.get('action', '')).strip().lower()}"
         return req.tool
 
     # ---- hash-chained audit (review §5) ----
 
     def _audit(self, actor: str, req: ActionRequest, decision: str, reason: str) -> None:
-        payload = json.dumps(
-            {"tool": req.tool, "args": req.args, "turn_id": req.turn_id, "tainted": req.tainted},
-            ensure_ascii=False,
-            sort_keys=True,
-        )
+        body: dict[str, Any] = {
+            "tool": req.tool,
+            "args": req.args,
+            "turn_id": req.turn_id,
+            "tainted": req.tainted,
+        }
+        if req.mcp_server:
+            # Only present on plugin rows, so a native action's audit payload is
+            # byte-identical to what it was before plugins existed.
+            body["mcp_server"] = req.mcp_server
+        payload = json.dumps(body, ensure_ascii=False, sort_keys=True)
         with self._db.conn as conn:
             row = conn.execute("SELECT hash FROM audit ORDER BY seq DESC LIMIT 1").fetchone()
             prev_hash = row["hash"] if row else "GENESIS"

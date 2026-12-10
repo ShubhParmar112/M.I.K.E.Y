@@ -29,13 +29,34 @@ class Mouth:
     def speaking(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
-    def say(self, text: str, tier: Tier = Tier.T1, blocking: bool = True) -> bool:
+    @property
+    def last_used(self) -> str | None:
+        """Which synth actually spoke last ("local" | "edge"), or None.
+
+        Exposed because a cloud voice that fails falls through to the local one
+        and *succeeds*, so a caller checking only whether speech happened cannot
+        tell that it is now hearing a different voice than it configured.
+        """
+        return self._synth.last_used
+
+    def speaks(self, language: str, *, private: bool = False) -> bool:
+        """Whether there is a voice for this language — asked before the model is
+        told to produce a rendering in it, not after."""
+        return self._synth.speaks(language, private=private)
+
+    def say(
+        self,
+        text: str,
+        tier: Tier = Tier.T1,
+        blocking: bool = True,
+        language: str = "en",
+    ) -> bool:
         """Speak a written reply. Returns whether anything was actually said."""
-        spoken = speakable(text)
+        spoken = speakable(text, language=language)
         if not spoken:
             return False
         try:
-            audio = self._synth.render(spoken, tier)
+            audio = self._synth.render(spoken, tier, language)
         except Exception as exc:  # noqa: BLE001 — a voice failure must never end a turn
             self.last_error = str(exc)
             return False

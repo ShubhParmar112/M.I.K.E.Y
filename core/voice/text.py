@@ -55,7 +55,9 @@ _MATH: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?<=[\w\)\]])\s*=\s*(?=[\w\-\(])"), " equals "),
 )
 
-_SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+# Devanagari ends a sentence with a danda, not a full stop. Without it the
+# truncator sees one enormous sentence and cuts a Hindi reply mid-word.
+_SENTENCE_END = re.compile(r"(?<=[.!?।])\s+")
 
 
 def _strip_markup(text: str) -> tuple[str, list[str]]:
@@ -105,18 +107,30 @@ def _truncate(text: str, max_chars: int) -> tuple[str, bool]:
     return " ".join(kept), True
 
 
-def speakable(text: str, max_chars: int = DEFAULT_MAX_CHARS) -> str:
-    """The spoken form of a written reply. Empty in, empty out."""
+def speakable(text: str, max_chars: int = DEFAULT_MAX_CHARS, language: str = "en") -> str:
+    """The spoken form of a written reply. Empty in, empty out.
+
+    `language` is the language the words are IN, not a translation request. Two
+    things here are English: the arithmetic verbalisation ("over", "minus") and
+    the parenthetical notes. Splicing those into a Hindi sentence sounds like a
+    fault rather than a feature, so a non-English rendering gets the markup
+    stripping and the length limit and nothing else — the full text is on screen
+    in English regardless, which is what the notes existed to point at.
+    """
     if not text or not text.strip():
         return ""
+    english = language == "en"
 
     body, notes = _strip_markup(text)
-    body = _verbalize_math(body)
+    if english:
+        body = _verbalize_math(body)
+    else:
+        notes = []
     body = _SPACES.sub(" ", body)
     body = _BLANK_LINES.sub("\n\n", body).strip()
 
     body, cut = _truncate(body, max_chars)
-    if cut:
+    if cut and english:
         notes.append("the rest is on screen")
 
     if not body.strip():
