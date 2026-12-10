@@ -119,6 +119,9 @@ def _event(props: list[tuple[str, str, str]]) -> Item | None:
     for label, name in (("Where", "LOCATION"), ("Repeats", "RRULE"), ("Status", "STATUS")):
         if text(name):
             out.append(f"{label}: {text(name)}")
+    skipped = [value for name, _, value in props if name == "EXDATE"]
+    if skipped:
+        out.append(f"Except: {','.join(skipped)}")
     if people:
         out.append(f"With: {', '.join(people)}")
     if text("DESCRIPTION"):

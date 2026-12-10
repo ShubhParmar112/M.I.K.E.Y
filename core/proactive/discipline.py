@@ -78,6 +78,10 @@ def may_speak(nudge: Nudge, attention: Attention) -> Verdict:
     """
     urgent = Urgency.rank(nudge.urgency) >= Urgency.rank(Urgency.HIGH)
 
+    if nudge.kind == "reminder":
+        # Asked for by name, at this time. None of the restraint below is about that.
+        return Verdict(not attention.busy, "mid-turn" if attention.busy else "")
+
     if attention.dismissals_by_kind.get(nudge.kind, 0) >= MUTE_AFTER_DISMISSALS:
         return Verdict(False, f"you've dismissed '{nudge.kind}' notes {MUTE_AFTER_DISMISSALS}+ times")
 

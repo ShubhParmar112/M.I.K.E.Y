@@ -49,7 +49,7 @@ Result on 50 cases: hit@1 85%, hit@3 90%, MRR 0.871, no false positives. Four ar
 ## Later
 
 - **Push notifications and voice input on the phone.** Both need HTTPS and their own design.
-- **Plugin isolation.** Run a plugin inside Docker with no network and no mounts unless granted.
+- **Monthly and yearly calendar repeats.** Daily and weekly ones are followed (`core/proactive/agenda.py`).
 - **Encrypted sync.** Still deferred by 06 §6 until a month of phone use shows the desktop must be on.
 - **Local training.** The exporter exists. The GPU here is an MX450 with 2 GB, which cannot fine-tune a 3B model.
 - **30 days of daily use.** Nobody can build this.

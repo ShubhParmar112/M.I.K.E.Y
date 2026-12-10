@@ -126,6 +126,32 @@ async function pollApprovals() {
   if (fresh) $("announce").textContent = `${fresh.tool} is waiting for your approval.`;
 }
 
+const shown = new Map(); // nudge id -> its notice
+
+/** Reminders and meetings. They stay until "Done", here or wherever else they were heard. */
+async function pollReminders() {
+  if (document.hidden || !$("pair").hidden) return;
+  const due = (await guarded(wire.nudges))?.filter((n) => n.kind === "reminder" || n.kind === "calendar");
+  if (!due) return;
+  const live = new Set(due.map((n) => n.id));
+  for (const [id, node] of shown) {
+    if (!live.has(id)) {
+      node.remove();
+      shown.delete(id);
+    }
+  }
+  for (const n of due) {
+    if (shown.has(n.id)) continue;
+    const done = async () => {
+      await guarded(() => wire.heard(n.id));
+      pollReminders();
+    };
+    const node = el("div.notice.bar", el("p", n.text), el("button", { type: "button", onclick: done }, "Done"));
+    shown.set(n.id, node);
+    $("reminders").append(node);
+  }
+}
+
 // --- chat ---
 
 // randomUUID needs HTTPS, which a page on your own network does not have.
@@ -160,7 +186,8 @@ function answerMarks(ev, state) {
   } else if (ev.served_by) {
     marks.push(el("li", local ? "Local model" : ev.served_by));
   }
-  if (state.brain && state.brain !== "operator") marks.push(el("li", `${state.brain} brain`));
+  if (state.brain === "reflex") marks.push(el("li", "Instant, no model"));
+  else if (state.brain && state.brain !== "operator") marks.push(el("li", `${state.brain} brain`));
   return el("ul.marks", ...marks);
 }
 
@@ -435,7 +462,11 @@ $("pair-form").addEventListener("submit", (e) => {
 });
 
 addEventListener("hashchange", route);
-document.addEventListener("visibilitychange", pollApprovals);
+function poll() {
+  pollApprovals();
+  pollReminders();
+}
+document.addEventListener("visibilitychange", poll);
 route();
-pollApprovals();
-setInterval(pollApprovals, POLL_MS);
+poll();
+setInterval(poll, POLL_MS);

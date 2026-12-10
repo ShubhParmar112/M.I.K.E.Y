@@ -140,6 +140,8 @@ Remembered facts are kept clean: a near-duplicate is skipped, a correction can `
 | `mikey pair [name] [--url <address>]` | Give another device its own access: prints a QR code and a link, once. Pairing a name again replaces its token. |
 | `mikey devices` / `mikey revoke <name>` | Which devices have access; cut one off, effective on its next request. |
 | `mikey voices [--lang xx] [--try <id>]` | Which voices it could speak with; `--try` plays a sample so you can choose by ear. |
+| `mikey jarvis` | A spoken briefing on your day, then it listens for "hey mikey". |
+| `mikey autostart on\|off` | Start `mikey jarvis` by itself when you log in to Windows. |
 | `mikey mcp add\|list\|tools\|allow\|disable <...>` | Plugins (MCP servers) — see **Plugins** below. |
 
 ## Plugins: reaching the things it doesn't have a tool for
@@ -151,19 +153,31 @@ connectors/tools, which is precisely the plugin protocol the vision asks for"*);
 it arrived at E1.
 
 ```powershell
-uv run mikey mcp add web -- npx -y @modelcontextprotocol/server-playwright
+uv run mikey mcp add web --net -- npx -y @modelcontextprotocol/server-playwright
 uv run mikey mcp list                    # what's installed, what works, what it costs
 uv run mikey mcp tools                   # every action, and whether it will ask
 uv run mikey mcp allow web navigate      # stop confirming one specific action
 uv run mikey mcp disable web             # the kill switch; no restart needed
 ```
 
-**Installing a plugin runs third-party code as you.** `mikey mcp add` says so, in
-those words, because it is true and because the executor's protections do not
-reach it: a plugin is not inside the sandbox, not confined to the workspace, and
-not limited to the seven allowed binaries. Real process isolation is Gen 8 work.
+**A plugin is somebody else's code, so it runs in a Docker container of its own.**
+By default it has no network, no view of your files, no environment variables you
+did not name, a read-only disk, no admin rights, and limits on memory and
+processes. You open up only what it needs:
 
-What *does* apply is everything else:
+| Option | What it gives the plugin |
+|---|---|
+| `--net` | the internet. `npx` and `uvx` plugins need it to download themselves |
+| `--mount PATH` / `--mount PATH:rw` | one folder, read-only or writable, at `/mnt/<name>`. Never M.I.K.E.Y's own |
+| `--image NAME` | a different Docker image. The default follows from the command |
+| `--no-sandbox` | everything: it runs as you, with no container at all |
+
+Docker Desktop has to be running. A plugin with `--net` can send out whatever you
+mounted, so treat those two together as giving the folder away. Plugins installed
+before this existed still run unsandboxed: remove and add them again. `mikey mcp
+list` says which is which.
+
+Everything else applies either way:
 
 - **Every action asks the first time.** The default is an approval card, never
   auto-allow. Installing the plugin was the act of trust; it is not consent to
@@ -320,6 +334,39 @@ The boundary is `core/reach/projects.py`, and it is the point of the package:
 
 Registering a directory is a grant of authority, so keep it small — register the
 repository you're working on, not your home directory.
+
+## Like JARVIS: things it does at once
+
+Some requests need no thinking, so no model is asked. They work offline, with no
+key, in well under a second, whether typed, spoken or sent from your phone:
+
+| Say | What happens |
+|---|---|
+| "open chrome", "open youtube" | starts an installed app, or a well-known site |
+| "volume to 30", "mute", "pause", "next song", "lock my pc" | does that |
+| "play lo-fi on youtube", "google best pizza in pune" | opens the search in your browser |
+| "system status", "how's the battery", "what's the time" | reads it off this computer |
+| "remind me to call mum at 5", "set a timer for 10 minutes", "wake me up at 7" | sets it, and says the time it understood |
+| "what are my reminders", "cancel the timer" | lists or cancels |
+| "what's on tomorrow", "what's on this week" | reads the calendar you ingested |
+| "weather in Mumbai", "will it rain tomorrow" | asks Open-Meteo, which needs no key |
+| "good morning", "brief me" | the time, the weather, today's calendar and reminders |
+
+`uv run mikey jarvis` opens with the briefing and then listens for "hey mikey".
+`uv run mikey autostart on` does that at every login. The microphone is then on for
+as long as you are logged in, though nothing it hears leaves this computer.
+
+- **Only your own words set these off.** They are not tools, so no model, plugin,
+  web page or email can trigger one. Each still goes through the policy engine and
+  into the audit trail. Nothing that deletes or shuts down is on the list.
+- **Reminders need M.I.K.E.Y running.** They survive a restart, and one that came due
+  while it was off is said late, with the time it was for. They appear as a Windows
+  notification, on the web page, and aloud when voice is on.
+- **You are told about a meeting 10 to 15 minutes ahead**, from your calendar export.
+  Export it again when it changes. Monthly and yearly repeats are not followed yet.
+- **The weather sends the place name to Open-Meteo**, and nothing else. Set
+  `MIKEY_PLACE` to your city to have it in the briefing.
+- **The phrasing is fixed and in English.** Anything else goes to the model as before.
 
 ## Speaking first
 
@@ -723,7 +770,8 @@ Useful env knobs: `MIKEY_LOCAL_BRAINS` (brains to run locally), `MIKEY_OLLAMA_MO
 | Reach beyond the sandbox: registered projects, git, GitHub (read-only), editor/browser | ✅ `core/reach/` |
 | Gateway access: bearer token on every route, bind control, refusals logged (E0) | ✅ `core/gateway/auth.py` |
 | MCP plugins: collapsed schemas under a visible budget, namespaced policy, kill switch (E1) | ✅ `core/mcp/` |
-| MCP process isolation (a plugin is third-party code, unsandboxed) | ⏳ Gen 8 |
+| Plugin isolation: each in its own container, no network or files unless granted | ✅ `core/mcp/sandbox.py` |
+| Instant requests without a model: PC control, reminders, agenda, weather, briefing | ✅ `core/reflex/` |
 | Web client and phone: one page, one token per device, approvals from anywhere (E2, E3) | ✅ `apps/web/`, `core/gateway/devices.py` |
 | Calendar and mail, from exported files | ✅ `core/ingest/personal.py` |
 | Knowledge graph: names that appear together (not yet used in answering) | ✅ `core/memory/graph.py` |

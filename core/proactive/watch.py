@@ -8,7 +8,7 @@ because only a surface knows whether anyone is there.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Protocol
 
 from core.config import Config, available_cloud_providers
@@ -16,12 +16,17 @@ from core.cost.governor import LOCAL_PROVIDERS, CostGovernor
 from core.events.schema import EventType, now
 from core.events.store import EventStore
 from core.missions.store import MissionStore
+from core.proactive.agenda import meetings
 from core.proactive.nudge import Nudge, NudgeStore
-from core.proactive.rules import AUTH_WINDOW, MissionGlance, World, evaluate
+from core.proactive.rules import AUTH_WINDOW, MeetingGlance, MissionGlance, World, evaluate
+from core.reflex.when import clock
 
 # How many recent model calls to look at when asking "are we degraded right now?".
 # Small enough to reflect the last few minutes rather than the day.
 RECENT_CALLS = 6
+# How long before a meeting to say so. The watcher looks every five minutes, so this
+# comes out as ten to fifteen minutes' warning.
+MEETING_NOTICE = timedelta(minutes=15)
 
 
 class Integrity(Protocol):
@@ -83,10 +88,19 @@ class Sentinel:
             budget_usd=spend.budget_usd,
             missions=missions,
             audit_ok=self._audit_ok(),
+            soon=self._soon(at),
             recent_local_turns=local,
             recent_turns=total,
             day_key=day.day,
         )
+
+    def _soon(self, at: datetime) -> list[MeetingGlance]:
+        at = at.astimezone()
+        return [
+            MeetingGlance(f"{m.title}@{m.start.isoformat()}", m.title, clock(m.start))
+            for m in meetings(self._events, at, at + MEETING_NOTICE)
+            if not m.all_day
+        ]
 
     def _audit_ok(self) -> bool:
         if self._policy is None:

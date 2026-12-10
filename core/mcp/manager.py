@@ -18,9 +18,8 @@ Three jobs, in order of how much they matter:
    mid-call degrades its own tool call and nothing else. No plugin failure may
    reach the turn, and none may take the gateway down.
 
-**What this does not provide is process isolation** (ADR-002, "Not decided
-here"). A server runs as your user with your network. `mikey mcp add` says so
-at install time; real sandboxing is Gen 8 work.
+Process isolation is `sandbox.py`: a plugin installed with an image runs in a
+container. One installed with `--no-sandbox` runs as you, with your network.
 """
 
 from __future__ import annotations
@@ -39,6 +38,7 @@ from core.mcp.collapse import (
     tool_name,
 )
 from core.mcp.registry import Server, ServerRegistry
+from core.mcp.sandbox import docker_command
 from core.policy.engine import Decision
 
 log = logging.getLogger(__name__)
@@ -149,9 +149,10 @@ class MCPManager:
 
         for name in list(self._live):
             live = self._live[name]
-            if name not in wanted or live.server.command != wanted[name].command:
-                # Removed, disabled, or respecified. A changed command is a
-                # different program, so the old one is stopped rather than reused.
+            if name not in wanted or live.server != wanted[name] or _docker_was_off(live.error):
+                # Removed, disabled, or respecified. A changed command, or changed
+                # limits, is a different program, so the old one is not reused. A
+                # plugin that failed only because Docker was not up yet tries again.
                 await self._disconnect(name)
 
         for name, server in wanted.items():
@@ -169,10 +170,17 @@ class MCPManager:
             await self._disconnect(name)
 
     async def _connect(self, server: Server) -> None:
+        command, stop = list(server.command), None
+        if server.image:
+            command, stop = docker_command(
+                server.name, server.command, image=server.image, network=server.network,
+                mounts=server.mounts, env=server.env_passthrough,
+            )
         client = StdioClient(
-            list(server.command),
+            command,
             env_passthrough=server.env_passthrough,
             cwd=server.cwd,
+            stop_command=stop,
         )
         entry = _Live(server=server, client=client, tools=[])
         self._live[server.name] = entry
@@ -311,6 +319,11 @@ class MCPManager:
         except Exception:  # noqa: BLE001
             return True
         return found is None or found.is_untrusted
+
+
+def _docker_was_off(error: str) -> bool:
+    """Docker Desktop starts well after login, and fails fast until then."""
+    return "error during connect" in error or "Docker daemon" in error
 
 
 def resolve_server(manager: MCPManager | None, tool: str) -> str:

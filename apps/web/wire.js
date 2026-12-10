@@ -40,6 +40,8 @@ export const health = () => json("/v1/health");
 export const brief = () => json("/v1/brief");
 export const missions = () => json("/v1/missions").then((r) => r.missions);
 export const approvals = () => json("/v1/approvals").then((r) => r.approvals);
+export const nudges = () => json("/v1/nudges").then((r) => r.nudges);
+export const heard = (id) => json(`/v1/nudges/${enc(id)}`, post({ outcome: "shown", how: "web" }));
 export const recall = (q) => json("/v1/memory/query", post({ q, k: 10 })).then((r) => r.hits);
 export const forget = (id) => json("/v1/memory/forget", post({ event_id: id }));
 export const entities = () => json("/v1/graph?limit=30").then((r) => r.entities);

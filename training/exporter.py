@@ -108,7 +108,8 @@ class TrainingExporter:
                         "ok": bool(ev.payload.get("ok", False)),
                     }
                 )
-        return [turns[tid] for tid in order]
+        # A reflex turn had no model in it, so there is nothing in it to learn.
+        return [turns[tid] for tid in order if turns[tid].brain != "reflex"]
 
     # ---- datasets ----
 

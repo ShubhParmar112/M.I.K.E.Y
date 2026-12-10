@@ -31,6 +31,8 @@ from core.orchestrator.tiering import classify_tier
 from core.policy.engine import ActionRequest, Decision, PolicyEngine
 from core.policy.preview import PREVIEWABLE, Preview, Previewer
 from core.reach.projects import ProjectRegistry
+from core.reflex.reflex import TOOL as REFLEX_TOOL
+from core.reflex.reflex import Reflex, Reply, Request
 from core.trace.store import TraceStore
 from core.voice.language import (
     bilingual_instruction,
@@ -103,6 +105,10 @@ class StreamEvent:
     data: dict[str, Any] = field(default_factory=dict)
 
 
+#: Recorded as the "brain" of a turn that no model took part in.
+REFLEX_BRAIN = "reflex"
+
+
 class ApprovalRegistry:
     """Pending approval futures, resolved by the gateway's /v1/approvals endpoint.
 
@@ -156,6 +162,7 @@ class Orchestrator:
         critic: Critic | None = None,
         projects: ProjectRegistry | None = None,
         mcp: MCPManager | None = None,
+        reflex: Reflex | None = None,
     ) -> None:
         self._config = config
         self._memory = memory
@@ -178,6 +185,8 @@ class Orchestrator:
         # Installed MCP plugins. None means none — a caller that never opted in
         # (tests, one-off tooling) gets the native toolset exactly as before.
         self._mcp = mcp
+        # Requests answered at once, without a model. None sends everything to one.
+        self._reflex = reflex
         self._previewer = Previewer(executor, memory, projects)
         self._assembler = ContextAssembler(
             memory.events, memory, config.context_budget_chars
@@ -187,6 +196,17 @@ class Orchestrator:
         self, session_id: str, user_input: str, *, spoken_language: str = ""
     ) -> AsyncIterator[StreamEvent]:
         turn_id = ulid()
+        if self._reflex is not None:
+            # In a thread: matching "open ..." can mean asking Windows what is installed.
+            request = await asyncio.to_thread(self._reflex.hear, user_input)
+            if request is not None:
+                yield StreamEvent(
+                    "status",
+                    {"turn_id": turn_id, "provider": self._gateway.provider,
+                     "brain": REFLEX_BRAIN, "tier": Tier.T1.value},
+                )
+                yield await self._act_at_once(self._reflex, request, turn_id, session_id, user_input)
+                return
         # Route first (S1): pick which brain handles this turn. A social sign-off
         # goes to the toolless conversation brain — which structurally cannot fire
         # memory_forget — while anything actionable goes to the full operator.
@@ -589,6 +609,49 @@ class Orchestrator:
             {"message": f"turn exceeded {MAX_STEPS} steps and was stopped (runaway guard)"},
         )
 
+    async def _act_at_once(
+        self, reflex: Reflex, request: Request, turn_id: str, session_id: str, user_input: str
+    ) -> StreamEvent:
+        """Carry out a request no model was needed for, through the same policy
+        check, audit, trace and memory as everything else."""
+        verdict = self._policy.evaluate(
+            ActionRequest(
+                tool=REFLEX_TOOL, args={"action": request.action, **request.args},
+                turn_id=turn_id, session_id=session_id,
+            )
+        )
+        if verdict.decision is Decision.ALLOW:
+            reply = await asyncio.to_thread(reflex.do, request)
+        else:
+            reply = Reply(f"I'm not allowed to do that, sir: {verdict.reason}.", ok=False)
+        private = reply.private or (
+            self._config.tier_classify and classify_tier(user_input) is Tier.T0
+        )
+        tier = Tier.T0 if private else Tier.T1
+        self._traces.span(
+            turn_id, "reflex",
+            {"action": request.action, "args": request.args, "ok": reply.ok,
+             "decision": verdict.decision.value},
+        )
+        for kind, text, provenance in (
+            (EventType.USER_MESSAGE, user_input, Provenance()),
+            (EventType.ASSISTANT_MESSAGE, reply.text,
+             Provenance(source="agent", trusted=not reply.tainted)),
+        ):
+            self._memory.record(
+                Event(
+                    type=kind.value, device=self._config.device_id, tier=tier,
+                    provenance=provenance,
+                    payload={"text": text, "session_id": session_id, "turn_id": turn_id,
+                             "brain": REFLEX_BRAIN},
+                )
+            )
+        return StreamEvent(
+            "final",
+            {"text": reply.text, "turn_id": turn_id, "tainted": reply.tainted,
+             "tier": tier.value, "served_by": ""},
+        )
+
     async def _verified_answer(
         self,
         *,
@@ -792,6 +855,8 @@ class Orchestrator:
         for ev in reversed(recent):  # newest first
             if ev.payload.get("session_id") != session_id:
                 continue
+            if ev.payload.get("brain") == REFLEX_BRAIN:
+                continue  # asking the time in the middle of a problem does not end it
             if now() - ev.ts > BRAIN_HINT_TTL:
                 return None
             brain = ev.payload.get("brain")

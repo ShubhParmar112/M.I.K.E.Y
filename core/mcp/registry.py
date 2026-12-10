@@ -56,6 +56,11 @@ class Server:
     #: True when `collapse` had to shorten this server's schema to fit the
     #: budget. Surfaced by `mikey mcp tools` so truncation is visible, not silent.
     description: str = ""
+    #: The Docker image it runs in. Empty means it runs as you, unconfined.
+    image: str = ""
+    network: bool = False
+    #: Folders shared with the container: `PATH` (read-only) or `PATH:rw`.
+    mounts: tuple[str, ...] = ()
 
     @property
     def is_untrusted(self) -> bool:
@@ -79,6 +84,9 @@ class _Mutable:
     env_passthrough: tuple[str, ...] = ()
     cwd: str | None = None
     description: str = ""
+    image: str = ""
+    network: bool = False
+    mounts: tuple[str, ...] = ()
     rules: dict[str, Decision] = field(default_factory=dict)
 
 
@@ -100,6 +108,9 @@ class ServerRegistry:
         env_passthrough: tuple[str, ...] = (),
         cwd: str | None = None,
         description: str = "",
+        image: str = "",
+        network: bool = False,
+        mounts: tuple[str, ...] = (),
     ) -> Server:
         name = _clean_name(name)
         if not name:
@@ -126,6 +137,9 @@ class ServerRegistry:
                     "env_passthrough": list(env_passthrough),
                     "cwd": cwd,
                     "description": description,
+                    "image": image,
+                    "network": network,
+                    "mounts": list(mounts),
                 },
             )
         )
@@ -194,6 +208,9 @@ class ServerRegistry:
                 env_passthrough=m.env_passthrough,
                 cwd=m.cwd,
                 description=m.description,
+                image=m.image,
+                network=m.network,
+                mounts=m.mounts,
             )
             for m in live.values()
         ]
@@ -246,6 +263,9 @@ class ServerRegistry:
                     env_passthrough=tuple(str(e) for e in env if isinstance(env, list)),
                     cwd=(str(ev.payload["cwd"]) if ev.payload.get("cwd") else None),
                     description=str(ev.payload.get("description") or ""),
+                    image=str(ev.payload.get("image") or ""),
+                    network=bool(ev.payload.get("network")),
+                    mounts=tuple(str(x) for x in ev.payload.get("mounts") or []),
                 )
             elif ev.type == EventType.MCP_SERVER_REMOVED.value:
                 live.pop(name, None)

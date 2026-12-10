@@ -83,6 +83,7 @@ class StdioClient:
         env_passthrough: tuple[str, ...] = (),
         cwd: str | None = None,
         request_timeout_s: float = REQUEST_TIMEOUT_S,
+        stop_command: list[str] | None = None,
     ) -> None:
         if not command:
             raise MCPError("a server needs a command to run")
@@ -90,6 +91,8 @@ class StdioClient:
         self._env_passthrough = env_passthrough
         self._cwd = cwd
         self._timeout = request_timeout_s
+        #: Ending the `docker` client does not end the container it started.
+        self._stop_command = stop_command
         self._proc: asyncio.subprocess.Process | None = None
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._next_id = 0
@@ -211,6 +214,8 @@ class StdioClient:
                     proc.kill()
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(proc.wait(), timeout=5.0)
+        if proc is not None and self._stop_command:
+            await _run_quietly(*self._stop_command)
         self._fail_pending(MCPError("server stopped"))
         self._proc = None
 
@@ -378,13 +383,17 @@ class StdioClient:
 async def _kill_tree(pid: int) -> None:
     """End a Windows process and its descendants. `npx` is a .cmd wrapper, so
     terminating only the direct child would leave the plugin itself running."""
+    await _run_quietly("taskkill", "/F", "/T", "/PID", str(pid))
+
+
+async def _run_quietly(*command: str) -> None:
     with contextlib.suppress(OSError, TimeoutError):
-        killer = await asyncio.create_subprocess_exec(
-            "taskkill", "/F", "/T", "/PID", str(pid),
+        proc = await asyncio.create_subprocess_exec(
+            *command,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        await asyncio.wait_for(killer.wait(), timeout=10.0)
+        await asyncio.wait_for(proc.wait(), timeout=10.0)
 
 
 def _render_content(content: Any) -> str:

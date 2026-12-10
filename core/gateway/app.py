@@ -56,6 +56,8 @@ from core.proactive.nudge import NudgeStore
 from core.proactive.watch import Sentinel
 from core.reach.projects import ProjectRegistry
 from core.storage.db import Database
+from core.reach.computer import notify
+from core.reflex.reflex import Reflex
 from core.trace.store import TraceStore
 
 
@@ -287,9 +289,10 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
     # connection isn't fatal and localized brains are served locally.
     gateway = _make_gateway(config, adapter, events)
     projects = ProjectRegistry(events, config.device_id)
+    reflex = Reflex(config, events)
     orch = Orchestrator(
         config, memory, traces, policy, gateway, executor, approvals,
-        critic=Critic(gateway), projects=projects, mcp=mcp,
+        critic=Critic(gateway), projects=projects, mcp=mcp, reflex=reflex,
     )
 
     # Proactivity (Gen 4): the gateway is the only thing that is always running, so
@@ -613,6 +616,8 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
                     "command": list(s.command),
                     "enabled": s.enabled,
                     "trust": s.trust,
+                    "sandboxed": bool(s.image),
+                    "network": s.network or not s.image,
                     "env_passthrough": list(s.env_passthrough),
                     "added": s.added.isoformat(),
                     "problem": problems.get(s.name, ""),
@@ -697,13 +702,24 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
                     pass
                 await asyncio.sleep(config.proactive_interval_s)
 
+        async def reminder_loop() -> None:
+            # Its own loop: a reminder was asked for, so it comes on time and
+            # whether or not MIKEY_PROACTIVE is on.
+            while True:
+                try:
+                    for nudge in await asyncio.to_thread(reflex.reminders.fire_due, nudges):
+                        await asyncio.to_thread(notify, "M.I.K.E.Y", nudge.text)
+                except Exception:  # noqa: BLE001 — as above
+                    pass
+                await asyncio.sleep(1)
+
+        app.state.loops = [asyncio.create_task(reminder_loop())]
         if config.proactive:
-            app.state.sentinel_task = asyncio.create_task(watch_loop())
+            app.state.loops.append(asyncio.create_task(watch_loop()))
 
     @app.on_event("shutdown")
     async def shutdown() -> None:
-        task = getattr(app.state, "sentinel_task", None)
-        if task is not None:
+        for task in app.state.loops:
             task.cancel()
         # Before the executor, so a plugin subprocess is never orphaned by a
         # shutdown that failed halfway.

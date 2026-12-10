@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 from rich.panel import Panel
 from rich.text import Text
+from rich.markup import escape
 from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -308,7 +309,7 @@ class MikeyHud(App[None]):
                 self._write(mark)
             self._write(
                 Panel(
-                    ev["text"],
+                    escape(ev["text"]),
                     border_style="cyan",
                     title="mikey",
                     subtitle=_fallback_subtitle(ev, self._primary),
@@ -360,7 +361,7 @@ class MikeyHud(App[None]):
         by_id = {n["id"]: n for n in pending}
         for nudge in speak:
             style = URGENCY_STYLE.get(nudge.urgency, "yellow")
-            self._write(f"[{style}]· {nudge.text}[/{style}]")
+            self._write(f"[{style}]· {escape(nudge.text)}[/{style}]")
             detail = by_id[nudge.id].get("detail")
             if detail:
                 self._write(f"  [dim]{detail}[/dim]")

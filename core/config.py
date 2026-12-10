@@ -286,6 +286,9 @@ class Config:
     voice_approval_timeout_s: float = field(
         default_factory=lambda: float(os.environ.get("MIKEY_VOICE_APPROVAL_TIMEOUT", "60"))
     )
+    # Where you are, for the weather. Sent to Open-Meteo, and only when you ask for the
+    # weather or a briefing. Empty means it asks you for a place instead.
+    place: str = field(default_factory=lambda: os.environ.get("MIKEY_PLACE", "").strip())
     device_id: str = field(default_factory=lambda: os.environ.get("MIKEY_DEVICE", "dev_desktop_1"))
 
     @property

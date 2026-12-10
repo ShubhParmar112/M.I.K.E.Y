@@ -38,6 +38,13 @@ class MissionGlance:
 
 
 @dataclass
+class MeetingGlance:
+    key: str
+    title: str
+    time: str
+
+
+@dataclass
 class World:
     """Everything the rules are allowed to look at, gathered once."""
 
@@ -51,6 +58,8 @@ class World:
     budget_usd: float = 0.0
     missions: list[MissionGlance] = field(default_factory=list)
     audit_ok: bool = True
+    # Meetings about to start.
+    soon: list[MeetingGlance] = field(default_factory=list)
     # Rejected gateway requests in the recent window, and how many distinct peers
     # they came from (E0). Counted, not just logged: the point of recording them
     # is that someone finds out.
@@ -142,6 +151,19 @@ def stalled_mission(world: World) -> Nudge | None:
     )
 
 
+def meeting_soon(world: World) -> Nudge | None:
+    """The hour is said, not "in ten minutes": a nudge can wait to be heard."""
+    if not world.soon:
+        return None
+    titles = " and ".join(f"“{m.title}” at {m.time}" for m in world.soon[:3])
+    return new_nudge(
+        "calendar",
+        f"Coming up, sir: {titles}.",
+        urgency=Urgency.HIGH,
+        dedup_key="calendar:" + "|".join(m.key for m in world.soon),
+    )
+
+
 def budget_pressure(world: World) -> Nudge | None:
     if not world.spend_enforced or world.spend_fraction < 0.8:
         return None
@@ -208,6 +230,7 @@ def gateway_probed(world: World) -> Nudge | None:
 
 
 RULES = (
+    meeting_soon,
     integrity_broken,
     gateway_probed,
     quota_pressure,

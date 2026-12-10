@@ -15,5 +15,7 @@ jobs:
         run: uv sync --all-extras
       - name: Lint
         run: uv run ruff check .
+      - name: Image for the plugin isolation tests
+        run: docker pull python:3.12-slim
       - name: Tests
         run: uv run pytest -q

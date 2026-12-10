@@ -89,6 +89,17 @@ ACTION_RULES: dict[str, dict[str, Decision]] = {
         "commit": Decision.ASK,
         "push": Decision.ASK,
     },
+    # Set off only by the person's own words (core/reflex), never by a model: it is
+    # not in any brain's tool list. That is what makes ALLOW right here.
+    "computer": dict.fromkeys(
+        (
+            "time", "date", "status", "mute", "unmute", "volume", "volume_up", "volume_down",
+            "play_pause", "next_track", "previous_track", "lock", "open_app", "open_site",
+            "youtube", "web_search", "weather", "agenda", "brief", "remind", "timer",
+            "reminders", "cancel_reminder",
+        ),
+        Decision.ALLOW,
+    ),
 }
 
 # Auto-allowed tools that stay allowed even on a tainted turn: they only READ

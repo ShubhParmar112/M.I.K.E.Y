@@ -121,6 +121,6 @@ The decision in §Decision stands — server-collapsed schemas remain right, and
 
 ## Not decided here
 
-- **Process isolation for MCP servers.** E1 ships explicit human install, a policy gate, mandatory taint, a kill switch, and an audit record — but a server is third-party code with its own network access and *cannot* go inside the existing executor sandbox, whose model is a confined workspace and a 7-binary allowlist. Real isolation (containers, or a restricted-user subprocess) stays Gen 8 work. `mikey mcp add` must say so at install time (D2).
+- **Process isolation for MCP servers.** E1 ships explicit human install, a policy gate, mandatory taint, a kill switch, and an audit record — but a server is third-party code with its own network access and *cannot* go inside the existing executor sandbox, whose model is a confined workspace and a 7-binary allowlist. *Decided since, on 2026-12-11:* each plugin runs in its own Docker container with no network and no mounts unless granted (`core/mcp/sandbox.py`). `--no-sandbox` is the old behaviour, and `mikey mcp add` says what that means.
 - Server signing and a registry (Gen 8).
 - Whether the executor itself should re-expose its tools over MCP, as [ADR-001](ADR-001-gen1-tech-stack.md) proposed. Orthogonal to this decision and not required by E1.

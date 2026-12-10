@@ -18,6 +18,7 @@ import httpx
 import typer
 import uvicorn
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.tree import Tree
@@ -420,7 +421,8 @@ def _collect_nudges(
     for nudge in speak:
         raw = by_id[nudge.id]
         color = _URGENCY_COLOR.get(nudge.urgency, "yellow")
-        console.print(f"[{color}]· {nudge.text}[/{color}]")
+        # Escaped: a meeting's title is written by whoever sent the invitation.
+        console.print(f"[{color}]· {escape(nudge.text)}[/{color}]")
         if raw.get("detail"):
             console.print(f"  [dim]{raw['detail']}[/dim]")
         sitting.said += 1
@@ -444,9 +446,11 @@ def _collect_nudges(
     if mouth is not None:
         # Spoken: the urgent ones only. Hearing three notes read out before you have
         # said anything is the behaviour that gets a voice assistant muted.
-        urgent = [n.text for n in speak if n.urgency == "high"]
+        urgent = [n for n in speak if n.urgency == "high"]
         if urgent:
-            _speak(mouth, " ".join(urgent))
+            # Your reminders and your calendar never go to a voice in the cloud.
+            private = any(n.kind in ("reminder", "calendar") for n in urgent)
+            _speak(mouth, " ".join(n.text for n in urgent), "T0" if private else "T1")
     return [by_id[n.id] for n in speak]
 
 
@@ -709,7 +713,7 @@ def _run_turn(
                 for mark in answer_marks(ev):
                     console.print(mark)
                 console.print(Panel(
-                    ev["text"], border_style="cyan", title="mikey",
+                    escape(ev["text"]), border_style="cyan", title="mikey",
                     subtitle=_fallback_subtitle(ev, primary),
                 ))
                 _speak_final(mouth, ev, tier)
@@ -848,6 +852,7 @@ def voice(
         help="wait to be called by name ('hey mikey') before answering, so it can "
         "be left running in a room. Default: MIKEY_WAKE, off.",
     ),
+    brief: bool = typer.Option(False, "--brief", help="open with a short briefing on the day"),
 ) -> None:
     """Talk to M.I.K.E.Y and hear it back.
 
@@ -932,6 +937,8 @@ def voice(
     _collect_nudges(sitting, mouth, how="voice")
 
     with _surface.client(timeout=None, client_name="cli") as client:
+        if brief:
+            _run_turn(client, session, "brief me", primary, mouth)
         while True:
             try:
                 # Checked between turns, so M.I.K.E.Y can speak first — but never
@@ -974,7 +981,7 @@ def voice(
                 # otherwise there is no way to tell whether it heard you, and you
                 # end up saying the name twice every time.
                 console.print("[bold cyan]awake[/bold cyan]")
-                _speak(mouth, "Yes?")
+                _speak(mouth, "Yes, sir?")
                 last_turn = time.monotonic()
                 continue
             if said.decision is Decision.SLEEP:
@@ -1017,6 +1024,48 @@ def voice(
             # After the turn, not before: a 30-second answer must not eat the
             # window you have to ask a follow-up in.
             last_turn = time.monotonic()
+
+
+@app.command()
+def jarvis(
+    synth: str = typer.Option("", help="voice: local (private, offline) | edge (neural) | off"),
+) -> None:
+    """Leave M.I.K.E.Y running: a briefing, then it listens for "hey mikey"."""
+    voice(session="", resume=False, synth=synth, listen_only=False, wake=True, brief=True)
+
+
+def _startup_file() -> Path:
+    return (
+        Path(os.environ["APPDATA"])
+        / "Microsoft/Windows/Start Menu/Programs/Startup/mikey.cmd"
+    )
+
+
+@app.command()
+def autostart(
+    state: str = typer.Argument("", help="on | off (nothing: say which it is)"),
+) -> None:
+    """Start `mikey jarvis` by itself when you log in to Windows."""
+    if sys.platform != "win32":
+        console.print("[red]autostart only works on Windows[/red]")
+        raise typer.Exit(1)
+    file = _startup_file()
+    if state == "on":
+        root = Path(__file__).resolve().parents[2]
+        file.write_text(
+            "@echo off\r\nchcp 65001 >nul\r\n"
+            f'cd /d "{root}"\r\nstart "M.I.K.E.Y" /min uv run --no-sync mikey jarvis\r\n',
+            encoding="utf-8", newline="",
+        )
+    elif state == "off":
+        file.unlink(missing_ok=True)
+    elif state:
+        console.print("[red]say on or off[/red]")
+        raise typer.Exit(1)
+    console.print(
+        f"[green]on[/green]: starts minimised at login [dim]({file})[/dim]"
+        if file.exists() else "off: start it yourself with [bold]mikey jarvis[/bold]"
+    )
 
 
 def _print_trace(turn_id: str) -> None:
@@ -2139,6 +2188,25 @@ def _print_mcp_budget(budget: dict[str, Any]) -> None:
     )
 
 
+def _fetch_image(image: str) -> None:
+    """Download a plugin's image now, in view, so that using it never has to."""
+    import subprocess
+
+    try:
+        have = subprocess.run(["docker", "image", "inspect", image], capture_output=True)
+        if have.returncode == 0:
+            return
+        console.print(f"[dim]downloading {image}...[/dim]")
+        if subprocess.run(["docker", "pull", image]).returncode == 0:
+            return
+    except FileNotFoundError:
+        pass
+    raise ValueError(
+        "Docker could not provide the image. Is Docker Desktop installed and running? "
+        "(--no-sandbox runs the plugin as you instead)"
+    )
+
+
 @mcp_app.command("add")
 def mcp_add(
     name: str = typer.Argument(..., help="short handle for the plugin"),
@@ -2150,18 +2218,55 @@ def mcp_add(
         None, "--env", help="environment VARIABLE NAME to pass through (repeatable)"
     ),
     describe: str = typer.Option("", "--describe", help="what this plugin is for"),
-    cwd: str = typer.Option("", "--cwd", help="directory to run it in"),
+    cwd: str = typer.Option("", "--cwd", help="directory to run it in (--no-sandbox only)"),
+    image: str = typer.Option(
+        "", "--image", help="Docker image to run it in (default: chosen from the command)"
+    ),
+    net: bool = typer.Option(False, "--net", help="let it use the network"),
+    mount: list[str] = typer.Option(
+        None, "--mount", help="share a folder, read-only; add :rw to let it write (repeatable)"
+    ),
+    no_sandbox: bool = typer.Option(
+        False, "--no-sandbox", help="run it as you, with your files and network"
+    ),
 ) -> None:
-    """Install a plugin. This runs third-party code as you.
+    """Install a plugin: third-party code, run in a Docker container.
+
+    It gets no network and none of your files unless you say so here.
 
     There is deliberately no tool for this. M.I.K.E.Y can use the plugins you
     give it and cannot install, re-enable or widen one, so nothing it reads can
     talk it into reaching further.
     """
+    from core.mcp import sandbox
+
     try:
+        mounts: tuple[str, ...] = ()
+        if no_sandbox:
+            if image or net or mount:
+                raise ValueError("--image, --net and --mount only apply to a sandboxed plugin")
+        else:
+            image = image or sandbox.IMAGES.get(command[0], "")
+            if not image:
+                raise ValueError(
+                    f"no Docker image is known for '{command[0]}': name one with --image, "
+                    "or run it unconfined with --no-sandbox"
+                )
+            sandbox.check_image(image)
+            if cwd:
+                raise ValueError("--cwd only applies with --no-sandbox; use --mount")
+            if command[0] in sandbox.DOWNLOADERS and not net:
+                raise ValueError(
+                    f"{command[0]} downloads the plugin each time it starts, so it needs --net"
+                )
+            mounts = tuple(sandbox.clean_mount(m, CONFIG.home) for m in mount or ())
+            _fetch_image(image)
         server = _mcp_registry().add(
             name,
             list(command),
+            image=image,
+            network=net,
+            mounts=mounts,
             trust="untrusted" if untrusted else "default",
             env_passthrough=tuple(env or ()),
             cwd=cwd or None,
@@ -2176,21 +2281,34 @@ def mcp_add(
         if server.env_passthrough
         else ""
     )
+    if server.image:
+        folders = "\n".join(
+            f"  {m.removesuffix(':rw')} as {sandbox.inside(m)} "
+            f"({'can write' if m.endswith(':rw') else 'read-only'})"
+            for m in server.mounts
+        )
+        limits = (
+            f"[green]Sandboxed[/green] in {server.image}.\n"
+            "network: " + (
+                "[yellow]yes, including this computer's local network[/yellow]"
+                if server.network else "none"
+            ) + "\nyour files: " + (f"\n{folders}" if folders else "none") + "\n"
+        )
+    else:
+        limits = (
+            "[yellow]This plugin is third-party code. It runs as your user account, "
+            "with your files and network, and it is NOT sandboxed.[/yellow]\n"
+        )
     console.print(
         Panel(
             f"[bold]{server.name}[/bold] -> {' '.join(server.command)}\n"
             f"trust: {server.trust}{env_line}\n\n"
-            "[yellow]This plugin is third-party code. It runs as your user account, "
-            "with your network access, and it is NOT sandboxed[/yellow] - the "
-            "executor's workspace confinement and binary allowlist do not apply to "
-            "it.\nWhat does apply: every action goes through an approval card until "
+            f"{limits}Either way: every action goes through an approval card until "
             "you say otherwise, everything it returns is treated as untrusted data "
             "and can never authorize an action, and "
-            f"[bold]mikey mcp disable {server.name}[/bold] cuts it off immediately.\n"
-            "[dim]Real process isolation is Gen 8 work (docs/adr/ADR-002, 'Not "
-            "decided here').[/dim]",
+            f"[bold]mikey mcp disable {server.name}[/bold] cuts it off immediately.",
             title="plugin installed",
-            border_style="yellow",
+            border_style="green" if server.image else "yellow",
         )
     )
 
@@ -2229,6 +2347,7 @@ def mcp_list(
     table.add_column("actions", justify="right")
     table.add_column("tokens", justify="right")
     table.add_column("trust")
+    table.add_column("runs")
     table.add_column("note")
     for s in servers:
         if not s["enabled"]:
@@ -2252,6 +2371,8 @@ def mcp_list(
             str(len(s.get("actions", []))),
             str(s.get("tokens", 0)),
             "[yellow]untrusted[/yellow]" if s["trust"] == "untrusted" else s["trust"],
+            "[yellow]as you[/yellow]" if not s.get("sandboxed")
+            else "sandboxed, network" if s.get("network") else "[green]sandboxed[/green]",
             note,
         )
     console.print(table)
