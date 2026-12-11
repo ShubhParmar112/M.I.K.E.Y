@@ -47,6 +47,8 @@ class ModelResponse:
     # collapsed generation was re-sampled. Recorded in the turn's trace so a
     # degraded reply is visible after the fact instead of silently smoothed over.
     notes: list[str] = field(default_factory=list)
+    # The provider read outside content itself (a web search) to write this.
+    untrusted: bool = False
 
 
 @dataclass(frozen=True)
@@ -205,6 +207,11 @@ class ModelGateway:
     @property
     def provider(self) -> str:
         return self._adapter.name
+
+    @property
+    def local(self) -> bool:
+        """Whether everyday turns are answered on this computer."""
+        return _is_local(self._adapter)
 
     @property
     def fallback_provider(self) -> str | None:

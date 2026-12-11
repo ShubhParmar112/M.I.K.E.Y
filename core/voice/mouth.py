@@ -24,10 +24,17 @@ class Mouth:
         self._player = player or Player()
         self._thread: threading.Thread | None = None
         self.last_error: str | None = None
+        #: Set whenever something is said, so the listener can drop the echo of it.
+        self.spoke = False
 
     @property
     def speaking(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def level(self) -> float:
+        """How loud it is speaking now, 0 to 1."""
+        return self._player.level if self.speaking else 0.0
 
     @property
     def last_used(self) -> str | None:
@@ -67,6 +74,8 @@ class Mouth:
                 else "private turn — the neural voice is not allowed to speak it"
             )
             return False
+
+        self.spoke = True
 
         def _play() -> None:
             try:

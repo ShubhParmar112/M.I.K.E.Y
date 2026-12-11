@@ -14,8 +14,8 @@ from pathlib import Path
 from executor.tools import Tools
 
 
-def serve(workspace: Path) -> None:
-    tools = Tools(workspace)
+def serve(workspace: Path, home: Path | None = None) -> None:
+    tools = Tools(workspace, home)
     # The protocol is UTF-8 in both directions, and must be said out loud: the core
     # writes UTF-8 bytes down the pipe, but a child process on Windows decodes stdio
     # in the system codepage (cp1252) unless told otherwise. Without this, every
@@ -48,8 +48,9 @@ def serve(workspace: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--workspace", required=True)
+    parser.add_argument("--home", default="", help="whose files are in reach; none: workspace only")
     args = parser.parse_args()
-    serve(Path(args.workspace))
+    serve(Path(args.workspace), Path(args.home) if args.home else None)
 
 
 if __name__ == "__main__":

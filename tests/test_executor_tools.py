@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
+
+import pytest
 
 from core.executor_client import ExecutorClient
 from executor.tools import Tools
@@ -118,3 +121,92 @@ async def test_text_survives_the_sandbox_boundary_in_both_directions(tmp_path: P
     assert wrote.ok
     assert (ws / "unicode.txt").read_text(encoding="utf-8") == text  # in
     assert read_back.ok and read_back.output == text  # and back out
+
+
+def test_the_persons_own_files_are_in_reach_and_the_old_version_is_kept(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    (home / "Desktop").mkdir(parents=True)
+    tools = Tools(tmp_path / "ws", home)
+    note = {"path": "Desktop/hello.docx", "content": "hello <world>"}
+    assert tools.call("fs_write", note).ok
+    assert (home / "Desktop" / "hello.docx").is_file()
+    assert tools.call("fs_write", {**note, "content": "second & last", "append": True}).ok
+    read = tools.call("fs_read", {"path": "Desktop/hello.docx"})
+    assert read.ok and read.tainted
+    assert read.output.split("\n") == ["hello <world>", "second & last"]
+    # By name alone, as somebody would say it.
+    assert tools.call("fs_read", {"path": "hello.docx"}).output == read.output
+    said = tools.call("fs_write", {**note, "content": "new"}).output
+    kept = sorted((tmp_path / "ws" / "replaced").iterdir())
+    assert kept and "kept at" in said
+    assert "hello <world>" in tools.call("fs_read", {"path": f"replaced/{kept[0].name}"}).output
+
+
+def test_keys_system_folders_and_its_own_code_stay_out_of_reach(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    (home / "Documents").mkdir()
+    (home / "Documents" / ".env").write_text("KEY=1")
+    tools = Tools(tmp_path / "ws", home)
+    own = Path(__file__).resolve().parents[1]
+    for path in (
+        home / ".ssh" / "config", home / "Documents" / ".env", home / "server.pem",
+        home / "AppData" / "Roaming" / "Startup" / "a.cmd", home / ".mikey" / "mikey.db",
+        home / "Documents" / "WindowsPowerShell" / "profile.ps1", own / "core" / "policy" / "engine.py",
+    ):
+        for tool in ("fs_read", "fs_write"):
+            r = tools.call(tool, {"path": str(path), "content": "x"})
+            assert not r.ok and "off limits" in r.output, path
+
+
+def test_a_page_is_read_as_text_and_the_home_network_is_not_the_web(tmp_path: Path) -> None:
+    from executor.documents import page_text
+
+    html = (
+        "<html><head><title>News</title><style>b{}</style></head><body><nav>Menu</nav>"
+        "<script>let a = '<p>no</p>'</script><h1>Rain &amp; wind</h1><p>Two <b>big</b> storms</p>"
+    )
+    assert page_text(html) == "News\n\nRain & wind\nTwo big storms"
+    for url in ("http://127.0.0.1:43110/v1/health", "http://192.168.0.1/", "http://localhost/"):
+        r = Tools(tmp_path).call("web_fetch", {"url": url})
+        assert not r.ok and "not the web" in r.output
+
+
+def test_a_long_file_comes_in_parts_that_add_up(tmp_path: Path) -> None:
+    tools = Tools(tmp_path)
+    text = "".join(f"line {n}\n" for n in range(2000))
+    (tmp_path / "long.txt").write_text(text, encoding="utf-8", newline="")
+    first = tools.call("fs_read", {"path": "long.txt", "size": 8000}).output
+    count = int(first.split("part 1 of ")[1].split(".")[0])
+    parts = [tools.call("fs_read", {"path": "long.txt", "size": 8000, "part": n}).output for n in range(1, count + 1)]
+    assert "".join(p.split("]\n\n", 1)[1] for p in parts) == text
+    assert "last part" in parts[-1]
+    (tmp_path / "long.txt").write_text("changed", encoding="utf-8")
+    assert tools.call("fs_read", {"path": "long.txt", "size": 8000}).output == "changed"
+
+
+def test_a_scanned_pdf_is_read(tmp_path: Path) -> None:
+    if sys.platform != "win32":
+        pytest.skip("uses Windows' own text recognition")
+    import fitz
+
+    page = fitz.open().new_page()
+    page.insert_text((72, 100), "Invoice from Sharma Traders", fontsize=28)
+    with fitz.open() as scan:
+        scan.new_page().insert_image(page.rect, pixmap=page.get_pixmap(dpi=150))
+        scan.save(tmp_path / "scan.pdf")
+    assert "Sharma Traders" in Tools(tmp_path).call("fs_read", {"path": "scan.pdf"}).output
+
+
+def test_a_presentation_is_made_from_an_outline(tmp_path: Path) -> None:
+    tools = Tools(tmp_path)
+    outline = "# Heat & cities\nA talk\n# Why <now>?\n- It is **hotter**\n  - by 2 C\n# A or B\n## A\n- x\n## B\n1. y"
+    assert tools.call("fs_write", {"path": "a.pptx", "content": outline}).ok
+    read = tools.call("fs_read", {"path": "a.pptx"}).output
+    for words in ("Heat & cities", "Why <now>?", "It is hotter", "by 2 C", "y"):
+        assert words in read
+    full = "# T\n# Too much\n" + "- a long point that goes on and on and on\n" * 40
+    refused = tools.call("fs_write", {"path": "a.pptx", "content": full})
+    assert not refused.ok and "slide 2" in refused.output
+    assert tools.call("fs_read", {"path": "a.pptx"}).output == read  # the good one is still there
+    assert not tools.call("fs_write", {"path": "b.pptx", "content": "no outline"}).ok

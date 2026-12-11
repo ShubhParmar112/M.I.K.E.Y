@@ -194,9 +194,9 @@ PLANNER_PROMPT = """You are M.I.K.E.Y's planner. Turn the user's goal into the S
 ordered sequence of concrete tool steps that a sandboxed executor can run.
 
 You may use ONLY these tools (no memory ops, no talking, no other names):
-- fs_list(path): list a directory in the workspace
-- fs_read(path): read a workspace file
-- fs_write(path, content): create or overwrite a workspace file
+- fs_list(path): list a folder
+- fs_read(path): read a file
+- fs_write(path, content): create or overwrite a file (.pptx: an outline, '# ' per slide, '- ' per point)
 - run_command(command): run an allowlisted command as an argv array, e.g. ["git", "status"] \
 (allowed binaries: git, python, py, uv, pip, where, whoami)
 - web_fetch(url): GET a URL (returns untrusted data)
@@ -205,7 +205,8 @@ Rules:
 - Every step must be a real action with correct arguments — never invent a tool or an argument.
 - Inspect before you change (fs_list / fs_read before fs_write) when it matters.
 - Keep it minimal: no filler steps, nothing the goal does not need.
-- Paths are workspace-relative; commands may use only the allowed binaries.
+- A plain path is in the workspace; 'Desktop/…', 'Documents/…' or 'Downloads/…' is the \
+user's own folder. Commands may use only the allowed binaries.
 
 Call `propose_plan` with the ordered steps, giving each a one-line rationale. Do not answer in \
 prose — the plan is the tool call."""
@@ -340,6 +341,13 @@ _FORGET = re.compile(
     re.I,
 )
 
+# Asking for something to be made or changed, whatever the thing is.
+_CHANGE = re.compile(
+    r"\b(add|append|put|insert|change|replace|rename|move|copy|paste|edit|fix|make|send|reply|"
+    r"press|click|close|play|start|stop|turn|set|say(s|ing)?|line|paragraph|message|app)\b",
+    re.I,
+)
+
 # A clearly social cue (greeting, sign-off, thanks, acknowledgement). Not anchored:
 # real goodbyes are messy ("yeah so that was it, will ttyl mikey").
 _SOCIAL = re.compile(
@@ -363,7 +371,9 @@ _SOCIAL = re.compile(
 # to unambiguous markers, since over-matching here just costs the reasoning prompt.
 _NEEDS_TOOLS = re.compile(
     r"\b("
-    r"file|folder|directory|path|workspace|repo|git|"
+    r"file|folder|directory|path|workspace|repo|git|document|desktop|screen|website|web ?page|type|"
+    r"pdf|docx?|pptx?|ppts|powerpoint|presentation|slides?|slide ?show|word|excel|notebook|"
+    r"summari[sz]e|summary|"
     r"read|write|open|save|create|run|execute|command|script|"
     r"fetch|download|url|https?|ingest|"
     r"remember|forget|recall|memor(y|ies|ise|ize)|"
@@ -491,6 +501,9 @@ class Router:
         # the capable brain rather than risk a toolless miss.
         if "?" in text:
             return Routing(OPERATOR, "question — may need memory or a lookup")
-        if _SOCIAL.search(text):
+        # "Add a line that says good night" is work with a pleasantry in it, and the
+        # conversation brain has nothing to do it with.
+        work = needs_tools or _CHANGE.search(text) or len(text.split()) > 15
+        if _SOCIAL.search(text) and not work:
             return Routing(CONVERSATION, "social/small-talk with no actionable request")
         return Routing(OPERATOR, "default: full-capability operator")

@@ -6,13 +6,17 @@ session with live approval cards. `mikey trace` answers "why did you do that?".
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import random
+import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import httpx
 import typer
@@ -37,8 +41,6 @@ from apps.surface import served_tag as _served_tag
 from core.config import CONFIG
 from core.cost.governor import LOCAL_PROVIDERS
 
-if TYPE_CHECKING:
-    pass
 
 app = typer.Typer(help="M.I.K.E.Y — personal AI cognitive operating system (Gen 1)")
 console = Console()
@@ -154,17 +156,21 @@ def revoke_cmd(name: str = typer.Argument(..., help="the device to cut off")) ->
     console.print(f"[green]revoked[/green] {name}")
 
 
-@app.command("web")
-def web_cmd() -> None:
-    """Open the web client in your browser, already signed in."""
+def _open_web(view: str = "") -> None:
     import webbrowser
 
     from core.gateway.auth import pair_url
 
+    _, token = _devices().enrol("browser")
+    webbrowser.open(pair_url(BASE, token) + view)
+
+
+@app.command("web")
+def web_cmd() -> None:
+    """Open the web client in your browser, already signed in."""
     ours = not _server_running()
     _ensure_server()
-    _, token = _devices().enrol("browser")
-    webbrowser.open(pair_url(BASE, token))
+    _open_web()
     console.print(f"[green]opened[/green] {BASE}")
     if ours:  # the gateway is a thread of this process and dies with it
         console.print("[dim]keep this window open; ctrl+c stops Mikey[/dim]")
@@ -454,8 +460,11 @@ def _collect_nudges(
     return [by_id[n.id] for n in speak]
 
 
-def _await_key(options: str, timeout_s: float) -> str | None:
-    """One keypress from `options`, or None if nobody pressed one in time.
+def _await_key(
+    options: str, timeout_s: float, answered: Callable[[], bool] = lambda: False
+) -> str | None:
+    """One keypress from `options`, None if nobody pressed one in time, or "" once
+    `answered` says it was settled somewhere else.
 
     Single-key, like the HUD's approvals, and with a deadline — because the voice
     loop cannot hear anything while it waits for the keyboard. An unanswered card
@@ -470,6 +479,8 @@ def _await_key(options: str, timeout_s: float) -> str | None:
         import select
 
         while time.monotonic() < deadline:
+            if answered():
+                return ""
             if select.select([sys.stdin], [], [], 0.2)[0]:
                 char = sys.stdin.read(1).lower()
                 if char in options:
@@ -480,6 +491,8 @@ def _await_key(options: str, timeout_s: float) -> str | None:
             char = msvcrt.getwch().lower()
             if char in options:
                 return char
+        if answered():
+            return ""
         time.sleep(0.05)
     return None
 
@@ -528,7 +541,25 @@ def _handle_approval(
             f"[yellow]approve? \\[y]es / \\[n]o / \\[s]ession "
             f"[dim](one key · denied in {timeout_s:.0f}s if nobody answers)[/dim][/yellow]"
         )
-        key = _await_key("yns", timeout_s)
+        _show_voice("thinking")
+        looked = time.monotonic()
+
+        def answered() -> bool:
+            """Whether the card was settled on a screen instead."""
+            nonlocal looked
+            if time.monotonic() - looked < 0.5:
+                return False
+            looked = time.monotonic()
+            # An unreachable gateway is not an answer.
+            cards = _surface.get("/v1/approvals", timeout=1.0).get("approvals")
+            return cards is not None and all(
+                c["approval_id"] != ev["approval_id"] for c in cards
+            )
+
+        key = _await_key("yns", timeout_s, answered)
+        if key == "":
+            console.print("[dim]answered on another screen[/dim]")
+            return
         if key is None:
             console.print("[dim]no answer — denied, and still listening[/dim]")
             _speak(mouth, "Nobody answered, so I've left it alone.")
@@ -682,6 +713,9 @@ def _run_turn(
     status = console.status("[dim]thinking…[/dim]", spinner="dots")
     turn_id: str | None = None
     tier = "T1"
+    told_to_wait = False
+    if approval_timeout_s is not None:  # a spoken turn
+        _show_voice("thinking", heard=user_input)
     try:
         status.start()
         for ev in stream_turn(
@@ -703,13 +737,29 @@ def _run_turn(
             elif kind == "action":
                 args = json.dumps(ev["args"], ensure_ascii=False)[:120]
                 console.print(f"[dim]→ {ev['tool']} {args}[/dim]{_served_tag(ev, primary)}")
+                if approval_timeout_s is not None:
+                    _show_voice("thinking", tool=ev["tool"])
+                if not told_to_wait:
+                    # Silence while a tool runs sounds like a crash.
+                    told_to_wait = True
+                    _speak(mouth, random.choice(("Working on it, sir.", "One moment, sir.",
+                                                 "Looking into it.")), tier)
+                    if mouth is not None:
+                        _show_voice("thinking")
             elif kind == "approval_request":
                 _handle_approval(client, ev, mouth, approval_timeout_s)
             elif kind == "action_result":
                 mark = "[green]ok[/green]" if ev["ok"] else "[red]failed[/red]"
                 console.print(f"[dim]← {ev['tool']} {mark}[/dim]")
+                if approval_timeout_s is not None:
+                    _show_voice("thinking", ok=bool(ev["ok"]))
             elif kind == "final":
                 tier = ev.get("tier", tier)  # recalling something private raises it mid-turn
+                if approval_timeout_s is not None:
+                    _show_voice("thinking", said=ev["text"], answer={
+                        k: ev[k] for k in ("turn_id", "tainted", "verified", "tier", "served_by")
+                        if k in ev
+                    })
                 for mark in answer_marks(ev):
                     console.print(mark)
                 console.print(Panel(
@@ -775,6 +825,67 @@ def hud(
 _voice_downgrade_said = False
 
 
+#: Set when Stop is pressed on the voice screen.
+_cut_off = threading.Event()
+
+
+@contextlib.contextmanager
+def _voice_screen(mic: Any, mouth: Any | None) -> Iterator[None]:
+    """While this is open, the voice screen gets the sound level and what is pressed
+    there comes back."""
+    over = threading.Event()
+
+    def link() -> None:
+        with _surface.client(timeout=2.0) as client:
+            while not over.is_set():
+                level = (mouth.level if mouth is not None else 0.0) or mic.level
+                reply: dict[str, Any] = {}
+                with contextlib.suppress(httpx.HTTPError, ValueError):
+                    reply = client.post(f"{BASE}/v1/voice/level", json={"level": level}).json()
+                mic.browser = reply.get("ears", "off")
+                for words in reply.get("words", []):
+                    mic.words.put(words)
+                if reply.get("press") == "stop":
+                    _cut_off.set()
+                elif reply.get("press") == "talk":
+                    mic.called.set()
+                over.wait(0.08 if reply.get("watched") else 1.0)
+
+    thread = threading.Thread(target=link, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        over.set()
+        thread.join(3.0)  # or a late report would say it is still here
+        _show_voice("off")
+
+
+def _show_voice(state: str, **details: Any) -> None:
+    """Tell the voice screen what is going on. Never worth failing a turn over."""
+    with contextlib.suppress(httpx.HTTPError):
+        _surface.rpost(
+            f"{BASE}/v1/voice",
+            json={"state": state, **{
+                k: v[:2000] if isinstance(v, str) else v for k, v in details.items()
+            }},
+            timeout=1.0,
+        )
+
+
+def _key_pressed() -> bool:
+    """Whether a key was pressed in this terminal, taking it."""
+    if sys.platform != "win32":
+        return False
+    import msvcrt
+
+    pressed = False
+    while msvcrt.kbhit():
+        msvcrt.getwch()
+        pressed = True
+    return pressed
+
+
 def _speak(mouth: Any | None, text: str, tier: str = "T1", language: str = "en") -> None:
     """Say something, and mention it once if the voice couldn't — or wasn't the
     one you asked for."""
@@ -783,7 +894,21 @@ def _speak(mouth: Any | None, text: str, tier: str = "T1", language: str = "en")
         return
     from core.events.schema import Tier
 
-    said = mouth.say(text, Tier.T0 if tier == "T0" else Tier.T1, language=language)
+    _cut_off.clear()
+    _show_voice("speaking", said=text)
+    said = mouth.say(
+        text, Tier.T0 if tier == "T0" else Tier.T1, language=language, blocking=False
+    )
+    _key_pressed()  # forget keys from before it started
+    try:
+        while getattr(mouth, "speaking", False):
+            if _key_pressed() or _cut_off.is_set():
+                mouth.hush()
+                break
+            time.sleep(0.05)
+    except KeyboardInterrupt:
+        mouth.hush()
+        raise
     if not said and mouth.last_error:
         console.print(f"[dim](voice: {mouth.last_error})[/dim]")
         mouth.last_error = None
@@ -856,10 +981,12 @@ def voice(
 ) -> None:
     """Talk to M.I.K.E.Y and hear it back.
 
-    Speech recognition runs on this machine, so what you say never leaves it.
+    Speech recognition runs on this machine. While the voice screen is open, Chrome does
+    it instead once M.I.K.E.Y is awake, which sends that sound to Google; "Keep it here"
+    on that screen stops it.
     Approvals still go through the keyboard: voice widens what you can ask for, it
-    does not widen what can be authorised. Say "stop" while it's talking to cut it
-    off, "goodbye" to end the session.
+    does not widen what can be authorised. Press any key while it's talking to cut it
+    off, say "goodbye" to end the session.
 
     With `--wake` it ignores the room until you say **"hey mikey"**, answers for a
     while, then goes back to ignoring it. That is the difference between a session
@@ -868,7 +995,7 @@ def voice(
     from core.voice.language import heard_language, language_name
     from core.voice.listen import Ears, Microphone, MicrophoneUnavailable, WhisperTranscriber
     from core.voice.mouth import Mouth
-    from core.voice.session import Decision, interpret, wake_pattern
+    from core.voice.session import Decision, interpret, wake_pattern, wake_prompt
     from core.voice.synth import make_synth
 
     _ensure_server()
@@ -881,8 +1008,13 @@ def voice(
     tiered = make_synth(kind, CONFIG.voice_name)
     mouth = Mouth(tiered) if tiered is not None else None
 
-    transcriber = WhisperTranscriber(CONFIG.stt_model, language=CONFIG.stt_language, written=CONFIG.written_language)
-    ears = Ears(Microphone(), transcriber)
+    wake_mode = CONFIG.wake_word if wake is None else wake
+    transcriber = WhisperTranscriber(
+        CONFIG.stt_model, language=CONFIG.stt_language, written=CONFIG.written_language,
+        prompt=wake_prompt(CONFIG.wake_phrase) if wake_mode else "",
+    )
+    mic = Microphone()
+    ears = Ears(mic, transcriber)
     with console.status("[dim]loading the speech model…[/dim]", spinner="dots"):
         try:
             transcriber.load()
@@ -903,7 +1035,6 @@ def voice(
         if mouth is not None
         else "voice: [dim]muted — replies on screen only[/dim]"
     )
-    wake_mode = CONFIG.wake_word if wake is None else wake
     waker = wake_pattern(CONFIG.wake_phrase)
     awake = not wake_mode  # without the gate it is always listening to you
     last_turn = time.monotonic()
@@ -911,7 +1042,8 @@ def voice(
     console.print(
         Panel(
             f"{voice_line} · hearing: [bold]{CONFIG.stt_model}[/bold] "
-            f"[dim](on-device, {CONFIG.stt_language})[/dim] · "
+            f"[dim](on-device, {CONFIG.stt_language}; Chrome once awake, if the voice "
+            f"screen is open)[/dim] · "
             f"provider: {primary}\n"
             + (f"[yellow]continuing[/yellow] {session}" if continuing
                else f"[green]new conversation[/green] {session}")
@@ -923,7 +1055,7 @@ def voice(
                 else "\n[dim]no wake word: everything it hears is a turn "
                 "(`--wake` to change that)[/dim]"
             )
-            + "\n[dim]speak after the prompt · \"stop\" cuts it off · \"goodbye\" "
+            + "\n[dim]speak after the prompt · any key cuts it off · \"goodbye\" "
             + ("sleeps" if wake_mode else "ends")
             + " · Ctrl+C to quit · `mikey chat` to type[/dim]",
             title="M.I.K.E.Y — voice",
@@ -936,9 +1068,11 @@ def voice(
     sitting = _Sitting()
     _collect_nudges(sitting, mouth, how="voice")
 
-    with _surface.client(timeout=None, client_name="cli") as client:
+    with _surface.client(timeout=None, client_name="cli") as client, _voice_screen(mic, mouth):
         if brief:
-            _run_turn(client, session, "brief me", primary, mouth)
+            # A conversation of its own: your calendar makes it private, and that would
+            # keep everything after it on the small local model too.
+            _run_turn(client, _new_session_id(), "brief me", primary, mouth)
         while True:
             try:
                 # Checked between turns, so M.I.K.E.Y can speak first — but never
@@ -950,6 +1084,9 @@ def voice(
                     # lets it go without anyone having to dismiss it.
                     awake = False
                     console.print(f"[dim](back to sleep — say “{called_it}”)[/dim]")
+                if mic.called.is_set():  # Talk was pressed: no name needed
+                    mic.called.clear()
+                    awake, last_turn = True, time.monotonic()
                 if awake:
                     console.print("[bold cyan]listening…[/bold cyan]")
                 # Nothing printed while asleep. `ears.listen()` returns after ~20s
@@ -958,7 +1095,11 @@ def voice(
                 # purpose is to be left running. Entering sleep says so once, and
                 # the "(ignored: …)" lines are the evidence it is still awake to
                 # the room.
-                heard = ears.listen()
+                if mouth is not None and mouth.spoke:
+                    ears.forget()  # or it answers itself
+                    mouth.spoke = False
+                _show_voice("listening" if awake else "asleep")
+                heard = ears.listen(on_sound=lambda: _show_voice("hearing"))
             except MicrophoneUnavailable as exc:
                 console.print(f"[red]microphone stopped:[/red] {exc}")
                 return
@@ -1021,6 +1162,7 @@ def voice(
             _run_turn(client, session, said.text, primary, mouth,
                       spoken_language=spoken_language,
                       approval_timeout_s=CONFIG.voice_approval_timeout_s)
+            _show_voice("listening")  # that exchange is over
             # After the turn, not before: a 30-second answer must not eat the
             # window you have to ask a follow-up in.
             last_turn = time.monotonic()
@@ -1029,9 +1171,49 @@ def voice(
 @app.command()
 def jarvis(
     synth: str = typer.Option("", help="voice: local (private, offline) | edge (neural) | off"),
+    screen: bool = typer.Option(True, help="open the voice screen in your browser"),
 ) -> None:
     """Leave M.I.K.E.Y running: a briefing, then it listens for "hey mikey"."""
+    if screen:
+        _ensure_server()
+        _open_web("&voice")
     voice(session="", resume=False, synth=synth, listen_only=False, wake=True, brief=True)
+
+
+@app.command()
+def brain(
+    which: str = typer.Argument("", help="claude | local (nothing: say which it is)"),
+) -> None:
+    """Choose who does the thinking: the model on this computer, or your Claude login."""
+    from core.models.claude_adapter import installed
+
+    if which not in ("", "claude", "local"):
+        console.print("[red]say claude or local[/red]")
+        raise typer.Exit(1)
+    if not which:
+        console.print(f"[bold]{CONFIG.provider}[/bold] [dim](change it: mikey brain claude|local)[/dim]")
+        return
+    if which == "claude" and not installed():
+        console.print(
+            "[red]Claude Code is not on this computer.[/red] Install it, run "
+            "[bold]claude[/bold] once to log in, then try again."
+        )
+        raise typer.Exit(1)
+    provider = "claude" if which == "claude" else "ollama"
+    if sys.platform != "win32":
+        console.print(f"add this to your shell profile: export MIKEY_PROVIDER={provider}")
+        return
+    subprocess.run(["setx", "MIKEY_PROVIDER", provider], check=True, capture_output=True)
+    if which == "claude":
+        console.print(
+            "[green]Claude, through the login on this computer.[/green] No API key.\n"
+            "What you ask now goes to Anthropic and counts against your Claude plan's limits. "
+            "Anything M.I.K.E.Y marks private stays on the local model, which also takes "
+            "over when Claude can't be reached."
+        )
+    else:
+        console.print("[green]The model on this computer.[/green] Nothing is sent anywhere.")
+    console.print("[dim]Close this terminal and open a new one for it to take effect.[/dim]")
 
 
 def _startup_file() -> Path:
@@ -1441,7 +1623,7 @@ def reasoning_eval_cmd(
 @app.command("spend")
 def spend_cmd() -> None:
     """This month's model spend against the budget (Gen 3 cost governor)."""
-    from core.cost.governor import CostGovernor
+    from core.cost.governor import SUBSCRIPTION_PROVIDERS, CostGovernor
     from core.events.store import EventStore
     from core.storage.db import Database
 
@@ -1460,7 +1642,11 @@ def spend_cmd() -> None:
     table.add_column("provider")
     table.add_column("USD", justify="right")
     for provider, cost in sorted(spend.by_provider.items(), key=lambda kv: -kv[1]):
-        label = f"{provider} [dim](local — free)[/dim]" if cost == 0 else provider
+        label = provider
+        if provider in SUBSCRIPTION_PROVIDERS:
+            label += " [dim](part of your plan)[/dim]"
+        elif cost == 0:
+            label += " [dim](local — free)[/dim]"
         table.add_row(label, f"${cost:.4f}")
     if not spend.by_provider:
         table.add_row("[dim]no model calls yet this month[/dim]", "$0.0000")
@@ -1775,7 +1961,12 @@ def providers_cmd() -> None:
     console.print(table)
 
     clouds = len(have)
-    if clouds == 0:
+    if CONFIG.provider == "claude":
+        console.print(
+            f"[green]claude[/green] is primary ({CONFIG.claude_model}), through the Claude Code "
+            "login on this computer. No API key. Private turns stay on the local model."
+        )
+    elif clouds == 0:
         from core.config import cloud_enabled
 
         if cloud_enabled():
@@ -1997,7 +2188,12 @@ def doctor() -> None:
     chain = " -> ".join([CONFIG.provider, *(a.name for a in _make_fallbacks(CONFIG))])
     # One cloud provider is the setup that silently degrades: when its daily
     # allowance goes, so does every good answer for the rest of the day.
-    if len(have) == 0:
+    if CONFIG.provider == "claude":
+        depth = (
+            "[green]no API key: uses the Claude Code login on this computer. Private "
+            "turns stay on the local model[/green]"
+        )
+    elif len(have) == 0:
         depth = (
             "[green]keyless — every answer is produced on this machine; "
             "no API key is read[/green]"

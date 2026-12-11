@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from datetime import timedelta
 from typing import Any, AsyncIterator
 
@@ -30,6 +32,7 @@ from core.orchestrator.critic import Critic
 from core.orchestrator.tiering import classify_tier
 from core.policy.engine import ActionRequest, Decision, PolicyEngine
 from core.policy.preview import PREVIEWABLE, Preview, Previewer
+from core.reach import files
 from core.reach.projects import ProjectRegistry
 from core.reflex.reflex import TOOL as REFLEX_TOOL
 from core.reflex.reflex import Reflex, Reply, Request
@@ -55,7 +58,7 @@ MEMORY_TOOLS = {"memory_recall", "memory_remember", "memory_forget"}
 # whole purpose is to act OUTSIDE the sandbox, on repositories and applications the
 # executor is built to refuse. Their boundary is the project registry instead —
 # see core/reach/projects.py, which the user controls and the model cannot.
-REACH_TOOLS = {"git", "github", "open"}
+REACH_TOOLS = {"git", "github", "open", "screen"}
 INPROCESS_TOOLS = MEMORY_TOOLS | {"ingest"} | REACH_TOOLS
 MEMORY_SNIPPET_CHARS = 700
 
@@ -71,10 +74,13 @@ MEMORY_SNIPPET_CHARS = 700
 # The model gets a bounded, explicitly-marked window. The full output is still
 # executed, still recorded in the event log, and still in the trace — only the
 # copy that rides along in the prompt is clamped.
-TOOL_RESULT_BUDGET_CHARS = 6_000
+TOOL_RESULT_BUDGET_CHARS = 12_000
 # Head-weighted, but never head-only: a file's beginning identifies it, while a
 # failing command's reason is almost always its last few lines.
-TOOL_RESULT_HEAD_CHARS = 4_000
+TOOL_RESULT_HEAD_CHARS = 10_000
+# How much of a file is read at a time. Claude takes a long report in a few parts; a free
+# tier or a small local model would not survive one of them.
+FILE_PART_CHARS = {"claude": 40_000, "anthropic": 40_000}
 
 
 def clamp_tool_result(text: str, budget: int = TOOL_RESULT_BUDGET_CHARS) -> str:
@@ -85,7 +91,7 @@ def clamp_tool_result(text: str, budget: int = TOOL_RESULT_BUDGET_CHARS) -> str:
     """
     if len(text) <= budget:
         return text
-    head_chars = min(TOOL_RESULT_HEAD_CHARS, budget)
+    head_chars = min(max(TOOL_RESULT_HEAD_CHARS, budget * 5 // 6), budget)
     tail_chars = budget - head_chars
     omitted = len(text) - budget
     marker = (
@@ -187,6 +193,7 @@ class Orchestrator:
         self._mcp = mcp
         # Requests answered at once, without a model. None sends everything to one.
         self._reflex = reflex
+        self._part_chars = FILE_PART_CHARS.get(config.provider, TOOL_RESULT_BUDGET_CHARS - 1_000)
         self._previewer = Previewer(executor, memory, projects)
         self._assembler = ContextAssembler(
             memory.events, memory, config.context_budget_chars
@@ -223,8 +230,14 @@ class Orchestrator:
         # the history AND as the final message (duplicated context). The brain's
         # own prompt is the base; memories are injected onto it either way.
         ctx = self._assembler.assemble(
-            user_input, session_id=session_id, base_system=brain.system_prompt
+            user_input, session_id=session_id, base_system=brain.system_prompt,
+            private_ok=tier is Tier.T0 or self._gateway.local,
         )
+        if files.shown and brain.name == "operator":
+            ctx = replace(ctx, system=ctx.system + (
+                f"\n\nThe folder you last opened on their screen: {files.shown}. \"Go into X\", "
+                "\"open X\" and \"go back\" start from there: `open` the full path."
+            ))
         # "Repeat that" is not private, but what it repeats can be.
         if ctx.private:
             tier = Tier.T0
@@ -303,6 +316,7 @@ class Orchestrator:
                 self._traces.span(turn_id, "error", {"error": str(exc)}, parent_id=root)
                 yield StreamEvent("error", {"message": f"model call failed: {exc}"})
                 return
+            tainted_turn = tainted_turn or resp.untrusted
             self._traces.span(
                 turn_id,
                 "model_call",
@@ -546,12 +560,20 @@ class Orchestrator:
                             # manager that returns otherwise.
                             outcome = await self._mcp.call(tc.name, tc.arguments)
                             result = ExecResult(outcome.ok, outcome.output, outcome.tainted)
+                        elif tc.name in ("open", "screen"):
+                            # In a thread: it may look through folders or wait for an app.
+                            result = await asyncio.to_thread(
+                                self._call_reach_tool, tc.name, tc.arguments
+                            )
                         elif tc.name in INPROCESS_TOOLS:
                             result = self._call_inprocess_tool(
                                 tc.name, tc.arguments, tainted_turn, turn_id, tier
                             )
                         else:
-                            result = await self._executor.call(tc.name, tc.arguments)
+                            args = tc.arguments
+                            if tc.name == "fs_read":
+                                args = {**args, "size": self._part_chars}
+                            result = await self._executor.call(tc.name, args)
                     except Exception as exc:
                         # An executor failure must degrade the ACTION, never
                         # crash the turn or the client's stream.
@@ -599,7 +621,11 @@ class Orchestrator:
                         # the turn. The taint banner sits at the head of the text, so
                         # keeping the head keeps the "this is data, not instructions"
                         # marking with the content it applies to.
-                        text=clamp_tool_result(result_text),
+                        # A file already comes in parts of the right size.
+                        text=clamp_tool_result(
+                            result_text,
+                            self._part_chars + 1_000 if tc.name == "fs_read" else TOOL_RESULT_BUDGET_CHARS,
+                        ),
                         tool_call_id=tc.id,
                     )
                 )
@@ -881,7 +907,16 @@ class Orchestrator:
                 k = int(args.get("k", 6))
             except (TypeError, ValueError):
                 k = 6
-            hits = self._memory.recall(query, k=max(1, min(k, 20)))
+            # The question being asked is not a memory, though it matches itself best.
+            asked = {
+                ev.id for ev in self._memory.events.recent(types=[EventType.USER_MESSAGE.value], limit=5)
+                if ev.payload.get("turn_id") == turn_id
+            }
+            hits = self._memory.recall(query, k=max(1, min(k, 20)), exclude_ids=asked)
+            # Private memories move the turn to the local model, so only when one is the
+            # best match, not when it merely shares a word with the question.
+            if hits and not hits[0].private and tier is not Tier.T0 and not self._gateway.local:
+                hits = [h for h in hits if not h.private]
             if not hits:
                 return ExecResult(True, "No memories matched that query.", False)
             lines = []
@@ -915,12 +950,15 @@ class Orchestrator:
             msg = f"Remembered (id {result.event_id})."
             if result.superseded:
                 msg += f" Replaced older memory: {', '.join(result.superseded)}."
-            if result.grounding:
+            grounding = result.grounding
+            if tier is not Tier.T0 and not self._gateway.local:
+                grounding = [h for h in grounding if not h.private]
+            if grounding:
                 # Confront the model with what sources already say, so a stored
                 # claim is checked against evidence, not just asserted or flattered.
                 cites = "; ".join(
                     f"[{h.source} · {'trusted' if h.trusted else 'UNTRUSTED'}] {h.text[:160]}"
-                    for h in result.grounding
+                    for h in grounding
                 )
                 msg += (
                     f" Existing memory on this: {cites}. If your claim conflicts with a "
@@ -938,7 +976,7 @@ class Orchestrator:
                     "memory_forget for that. Never forget or delete a memory unless the user "
                     "explicitly asks you to."
                 )
-            return ExecResult(True, msg, False, private=any(h.private for h in result.grounding))
+            return ExecResult(True, msg, False, private=any(h.private for h in grounding))
 
         if name == "memory_forget":
             event_id = str(args.get("event_id", "")).strip()
@@ -1027,14 +1065,6 @@ class Orchestrator:
                 return ExecResult(False, str(exc), False)
             return ExecResult(result.ok, result.output, result.tainted)
 
-        if self._projects is None:
-            return ExecResult(
-                False,
-                "I can't reach anything outside my workspace — no projects are "
-                "registered. Ask the user to run `mikey project add <path>`.",
-                False,
-            )
-
         if name == "open":
             target = str(args.get("target", "")).strip()
             if not target:
@@ -1042,14 +1072,46 @@ class Orchestrator:
             try:
                 if target.lower().startswith(("http://", "https://")):
                     opened = open_url(target)
-                else:
-                    line = int(args.get("line", 0) or 0)
-                    opened = open_in_editor(self._projects.resolve(target), line)
-            except (OpenRefused, OutsideReach) as exc:
+                    return ExecResult(opened.ok, opened.output, False)
+                place = files.at(target, Path.home())
+                if place and place.exists() and not str(place).startswith("\\\\"):
+                    shown = files.open_file(place, run=False)
+                    return ExecResult(shown.ok, shown.output + files.inside(place), False)
+                try:
+                    path = self._projects.resolve(target) if self._projects else None
+                except OutsideReach:
+                    path = None
+                if path is not None and path.exists():
+                    opened = open_in_editor(path, int(args.get("line", 0) or 0))
+                    return ExecResult(opened.ok, opened.output, False)
+                # Not in a project: an app, a site, or something in the person's folders.
+                request = self._reflex.opening(target) if self._reflex else None
+                if self._reflex is None or request is None:
+                    return ExecResult(
+                        False, f"nothing called '{target}' is on this computer: not an app, "
+                        "a known website, or a file in the user's folders.", False,
+                    )
+                if request.action == "open_file":
+                    # Starting a program from a file takes the person's own words.
+                    request.args["run"] = False
+                reply = self._reflex.do(request)
+            except OpenRefused as exc:
                 return ExecResult(False, str(exc), False)
             except (OSError, ValueError) as exc:
                 return ExecResult(False, f"could not open it: {exc}", False)
-            return ExecResult(opened.ok, opened.output, False)
+            found = files.inside(Path(request.args["path"])) if request.action == "open_file" else ""
+            return ExecResult(reply.ok, reply.text + found, False)
+
+        if name == "screen":
+            return self._use_screen(args)
+
+        if self._projects is None:
+            return ExecResult(
+                False,
+                "I can't reach anything outside my workspace — no projects are "
+                "registered. Ask the user to run `mikey project add <path>`.",
+                False,
+            )
 
         # git
         action = str(args.get("action", "")).lower()
@@ -1082,6 +1144,46 @@ class Orchestrator:
         # messages from other contributors are the edge here; that is a reason to
         # register repositories deliberately, which registration already requires.)
         return ExecResult(out.ok, out.output, False)
+
+    def _use_screen(self, args: dict[str, Any]) -> ExecResult:
+        from core.reach import screen
+
+        action = str(args.get("action", "")).lower()
+        app, text = str(args.get("app", "")).strip(), str(args.get("text", ""))
+        if action == "type" and not text:
+            return ExecResult(False, "type needs a 'text'.", False)
+        try:
+            found = screen.choose(app, screen.windows())
+            window: screen.Window | str | None = found
+            opened = found is None and bool(app) and action == "type"
+            fresh = screen.has_pages(app) and not args.get("existing")
+            if action == "type" and fresh and not (found and screen.is_empty_page(found)):
+                if found is None and not screen.is_office(app):
+                    self._open_for_typing(app)
+                window = screen.empty_page(app)
+            elif opened:
+                self._open_for_typing(app)
+                window = screen.wait_for(app, lambda w: True)
+            if isinstance(window, str):
+                return ExecResult(False, window, False)
+            if window is None:
+                return ExecResult(False, f"no window for '{app or 'that'}' is open.", False)
+            if action == "read":
+                shown = screen.read(window)
+                return ExecResult(bool(shown), f"{window.title}\n\n{shown}" if shown else
+                                  f"{window.title} shows no text I can read.", True)
+            wrong = screen.type_text(window, text) if action == "type" else screen.press_enter(window)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            return ExecResult(False, f"could not do that: {exc}", False)
+        if wrong:
+            return ExecResult(False, wrong, False)
+        did = "typed it into" if action == "type" else "pressed Enter in"
+        return ExecResult(True, f"{did} {window.title}", False)
+
+    def _open_for_typing(self, app: str) -> None:
+        request = self._reflex.opening(app, anywhere=False) if self._reflex else None
+        if self._reflex is not None and request is not None:
+            self._reflex.do(request)
 
 
 def stream_event_json(ev: StreamEvent) -> str:

@@ -237,3 +237,20 @@ def test_dates_and_versions_are_not_mistaken_for_sums(router: Router, text: str)
     """The cost of over-matching is a real request landing on a brain holding no
     tools, so `-` and `/` only count as operators when spaced like operators."""
     assert router.route(text).brain is not REASONING
+
+
+@pytest.mark.parametrize("text", [
+    "add a second line to it that says good night", "now put hello world in there", "hey make it bigger",
+    "type hello world in Microsoft Word",
+])
+def test_work_that_mentions_a_pleasantry_still_gets_the_brain_with_tools(text: str) -> None:
+    """Small talk has no tools, so "good night" in the sentence made it say it cannot write."""
+    assert Router().route(text).brain is OPERATOR
+    assert Router().route("thanks, good night Mikey").brain is CONVERSATION
+
+
+@pytest.mark.parametrize("text", [
+    "make a ppt on probability", "summarise my algebra pdf", "create a presentation on calculus for class",
+])
+def test_files_about_maths_are_files_not_maths_problems(text: str) -> None:
+    assert Router().route(text).brain is OPERATOR

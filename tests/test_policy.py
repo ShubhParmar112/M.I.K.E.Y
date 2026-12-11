@@ -10,40 +10,46 @@ def _req(tool: str, tainted: bool = False, args: dict | None = None) -> ActionRe
     )
 
 
-def test_reads_allowed_writes_ask_unknown_denied(db: Database) -> None:
+def test_what_asks_and_what_does_not(db: Database) -> None:
+    """Their files, apps and websites never ask, and neither does an earlier web page
+    make them. What cannot be taken back, and running code, always does."""
     policy = PolicyEngine(db)
-    assert policy.evaluate(_req("fs_read")).decision is Decision.ALLOW
-    assert policy.evaluate(_req("fs_write")).decision is Decision.ASK
-    assert policy.evaluate(_req("run_command")).decision is Decision.ASK
+    free = [
+        ("fs_read", {"path": "a"}), ("fs_write", {"path": "a"}), ("fs_list", {}), ("ingest", {}),
+        ("open", {"target": "https://mail.google.com/mail/u/0/"}), ("memory_recall", {}),
+        ("web_fetch", {"url": "https://example.com/a?b=c"}),
+        ("screen", {"action": "type"}), ("screen", {"action": "read"}), ("git", {"action": "log"}),
+    ]
+    for tool, args in free:
+        for tainted in (False, True):
+            assert policy.evaluate(_req(tool, tainted, args)).decision is Decision.ALLOW, tool
+    for tool, args in [
+        ("run_command", {}), ("memory_forget", {}), ("screen", {"action": "send"}),
+        ("git", {"action": "push"}),
+    ]:
+        assert policy.evaluate(_req(tool, args=args)).decision is Decision.ASK, tool
+    assert policy.evaluate(_req("screen", args={"action": "click"})).decision is Decision.DENY
     assert policy.evaluate(_req("format_disk")).decision is Decision.DENY
 
 
-def test_taint_escalates_allow_to_ask(db: Database) -> None:
+def test_a_page_cannot_carry_text_out_or_plant_a_memory(db: Database) -> None:
     policy = PolicyEngine(db)
-    assert policy.evaluate(_req("fs_read", tainted=True)).decision is Decision.ASK
-    # web_fetch included: a tainted turn fetching a crafted URL is the classic
-    # exfiltration channel and must go through the user
-    assert policy.evaluate(_req("web_fetch", tainted=True)).decision is Decision.ASK
-    assert policy.evaluate(_req("web_fetch", tainted=False)).decision is Decision.ALLOW
-
-
-def test_memory_recall_is_taint_safe(db: Database) -> None:
-    """A pure internal memory read can't exfiltrate, so it stays auto-allowed even
-    on a tainted turn — no approval fatigue once a document is in play."""
-    policy = PolicyEngine(db)
-    assert policy.evaluate(_req("memory_recall", tainted=True)).decision is Decision.ALLOW
-    # but the exfil channels are still gated on a tainted turn
-    assert policy.evaluate(_req("web_fetch", tainted=True)).decision is Decision.ASK
+    long = "https://example.com/?q=" + "x" * 400
+    for tool, args in [
+        ("web_fetch", {"url": long}), ("open", {"target": long}), ("memory_remember", {}),
+    ]:
+        assert policy.evaluate(_req(tool, False, args)).decision is Decision.ALLOW
+        assert policy.evaluate(_req(tool, True, args)).decision is Decision.ASK
 
 
 def test_session_grant_converts_ask_to_allow(db: Database) -> None:
     policy = PolicyEngine(db)
-    req = _req("fs_write")
+    req = _req("memory_forget")
     assert policy.evaluate(req).decision is Decision.ASK
     policy.grant_session(req)
     assert policy.evaluate(req).decision is Decision.ALLOW
     # grants are per-session
-    other = ActionRequest(tool="fs_write", args={}, turn_id="t2", session_id="s2")
+    other = ActionRequest(tool="memory_forget", args={}, turn_id="t2", session_id="s2")
     assert policy.evaluate(other).decision is Decision.ASK
 
 

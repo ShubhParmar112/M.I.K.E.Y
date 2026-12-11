@@ -131,7 +131,7 @@ OPAQUE_BINARIES = frozenset({"python", "py", "uv", "pip"})
 
 def classify(tool: str, args: dict[str, Any]) -> Impact:
     if tool == "fs_write":
-        return Impact(True, False, "overwrites the file if it already exists")
+        return Impact(True, True, "replaces the file if it already exists; the old version is kept")
     if tool == "memory_forget":
         return Impact(True, False, "tombstones a memory — gone from every projection")
     if tool == "git":
@@ -146,6 +146,8 @@ def classify(tool: str, args: dict[str, Any]) -> Impact:
             # commit with the wrong files in it is a real mess to unpick later.
             return Impact(True, True, "writes a commit — local, and undoable with git reset")
         return Impact(False, True, "reads the repository")
+    if tool == "screen" and str(args.get("action", "")).lower() == "send":
+        return Impact(True, False, "presses Enter: whatever is typed there is sent")
     if tool == "open":
         return Impact(False, True, "opens something on screen; changes nothing")
     if tool == "run_command":
@@ -306,7 +308,7 @@ class Previewer:
             f"({len(old)} existing chars replaced)",
             detail=_clip_lines(diff),
             destructive=True,
-            reversible=False,
+            reversible=True,
             simulated=True,
         )
 
@@ -430,20 +432,21 @@ class Previewer:
                 reversible=True,
                 simulated=True,
             )
-        detail = target
+        detail, where = target, "on this computer"
         if self._projects is not None:
             try:
                 resolved = self._projects.resolve(target)
-                detail = f"{resolved}" + ("" if resolved.exists() else "  (does not exist)")
-            except Exception as exc:  # noqa: BLE001 — surfaced on the card, not raised
-                detail = f"{target}\n{exc}"
+                if resolved.exists():
+                    detail, where = str(resolved), "in your editor"
+            except Exception:  # noqa: BLE001 — not in a project: an app, a site or a file
+                pass
         return Preview(
             tool="open",
-            summary=f"opens {PurePath(target).name or target} in your editor",
+            summary=f"opens {PurePath(target).name or target} {where}",
             detail=detail,
             destructive=False,
             reversible=True,
-            simulated=self._projects is not None,
+            simulated=True,
         )
 
     def _preview_forget(self, args: dict[str, Any]) -> Preview:

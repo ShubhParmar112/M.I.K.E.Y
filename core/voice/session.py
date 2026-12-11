@@ -103,6 +103,11 @@ def wake_pattern(phrase: str = "") -> re.Pattern[str]:
     return re.compile(rf"\b{words}\b", re.IGNORECASE)
 
 
+def wake_prompt(phrase: str = "") -> str:
+    """What to tell the transcriber to expect, so the name survives it."""
+    return f"{phrase.strip().title() or 'Hey Mikey'}, what time is it?"
+
+
 def called(text: str, pattern: re.Pattern[str] | None = None) -> tuple[bool, str]:
     """Whether this utterance names M.I.K.E.Y, and what is left after the name.
 
@@ -123,11 +128,34 @@ def called(text: str, pattern: re.Pattern[str] | None = None) -> tuple[bool, str
 
 
 # Matched against the punctuation-stripped form, so "that's" arrives as "that s".
+# The whole utterance, because "sleep" also starts a question about sleeping.
 _QUIT = re.compile(
-    r"^(good ?bye|bye|good ?night|stop listening|exit|quit|"
-    r"that ?'?s all( for now)?)\b",
+    r"^(?:(?:al+ ?right|ok|okay|so|and|well|now|then|thanks|thank you|hey|you can|"
+    + DEFAULT_WAKE.pattern
+    + r") )*(?:good ?bye|bye(?: ?bye)*|good ?night|(?:go to |now )?sleep|stop listening|exit|quit|"
+    r"that ?'?s all|go offline|power down)"
+    r"(?: (?:for now|now|then|thanks|thank you|sir|see you(?: later)?|bye|"
+    + DEFAULT_WAKE.pattern
+    + r"))*$",
     re.IGNORECASE,
 )
+#: What Chrome writes for the name. "My key" is also something people say, so only
+#: straight after a greeting, or on its own.
+_NAME_MISHEARD = re.compile(
+    r"^((?:(?:hey|hi|hello|ok|okay|al+ ?right|thanks|thank you|stop|good ?night|bye)[\s,-]+)*"
+    r"(?:it's\s+)?)(?:my key|by key|bhai ki|my ki|mai ki)\b",
+    re.IGNORECASE,
+)
+_CHATGPT_MISHEARD = re.compile(r"\b(?:charge|chart|chat|chad|church)[\s-]*g\s*p\s*t\b", re.IGNORECASE)
+
+
+def respell(text: str) -> str:
+    """Put right the names a speech recogniser does not know."""
+    text = _CHATGPT_MISHEARD.sub("ChatGPT", text)
+    found = _NAME_MISHEARD.match(text)
+    if found and (found[1].strip() or found.end() == len(text.rstrip(" .!?,"))):
+        text = f"{found[1]}Mikey{text[found.end():]}"
+    return text
 _HUSH = re.compile(r"^(stop|shush|quiet|be quiet|shut up|enough|never ?mind)\b", re.IGNORECASE)
 
 
@@ -158,7 +186,7 @@ def interpret(
     `wake_mode` defaults off, so this reads exactly as it did before for a caller
     that does not ask for the gate.
     """
-    text = heard.strip()
+    text = respell(heard.strip())
     bare = _bare(text)
     if not bare:
         return Utterance(text, Decision.IGNORE)
@@ -179,7 +207,7 @@ def interpret(
         # a whole conversation — none of it is addressed to M.I.K.E.Y, and acting
         # on any of it is the behaviour that makes an always-on microphone
         # intolerable.
-        if not named:
+        if not named or _QUIT.match(bare):
             return Utterance(text, Decision.IGNORE)
         return (
             Utterance("", Decision.WAKE, woke=True)
@@ -224,7 +252,7 @@ def approval_announcement(
     what = tool.replace("_", " ")
     lead = "This one would change or delete something" if destructive else "I need your approval"
     tail = f" — {reason.rstrip('.')}." if reason else "."
-    where = " It's waiting in the terminal: press y or n."
+    where = " It's on the voice screen, or press y or n in the terminal."
     if timeout_s:
         where += f" I'll leave it alone if nobody answers in {round(timeout_s)} seconds."
     return f"{lead}: {what}{tail}{where}"

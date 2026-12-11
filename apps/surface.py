@@ -170,7 +170,7 @@ def answer_marks(ev: dict[str, Any]) -> list[str]:
     its own state: shown as a pass it would undo the reason for checking."""
     marks = []
     if ev.get("tainted"):
-        marks.append("[yellow]drew on untrusted content (web, files or mail)[/yellow]")
+        marks.append("[yellow]used text from the web, files or mail[/yellow]")
     if "verified" in ev:
         marks.append(
             {
@@ -186,7 +186,7 @@ def approval_body(ev: dict[str, Any]) -> tuple[str, str]:
     args = json.dumps(ev.get("args", {}), ensure_ascii=False)
     body = f"[bold]{ev['tool']}[/bold]\n{args}\n[dim]{ev.get('reason', '')}[/dim]"
     if ev.get("tainted"):
-        body += "\n[yellow]asked for after reading untrusted content[/yellow]"
+        body += "\n[yellow]asked for after reading the web, a file or mail[/yellow]"
     # A second brain's read of the action, when present (S1 critic).
     note = ev.get("critic_note")
     if note:

@@ -46,6 +46,8 @@ class Price:
 
 # Providers that run on the user's own machine: no marginal cost, ever.
 LOCAL_PROVIDERS = frozenset({"ollama", "fake"})
+# Paid for by a plan the person already has, so one more call costs nothing more.
+SUBSCRIPTION_PROVIDERS = frozenset({"claude"})
 
 # Published list prices, matched as a substring of the model id. APPROXIMATE and
 # dated (early 2026) — vendor pricing drifts, so treat this as a budget guide, not
@@ -120,7 +122,7 @@ def daily_call_cap_for(provider: str) -> int:
 def price_for(provider: str, model: str) -> tuple[Price, bool]:
     """(price, exact). `exact` is False when the model wasn't in the table and the
     conservative fallback was used."""
-    if provider in LOCAL_PROVIDERS:
+    if provider in LOCAL_PROVIDERS | SUBSCRIPTION_PROVIDERS:
         return Price(0.0, 0.0), True
     key = (model or "").lower()
     for prefix, price in PRICES.items():

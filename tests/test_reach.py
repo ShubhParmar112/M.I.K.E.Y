@@ -178,7 +178,7 @@ def test_reads_are_allowed_and_writes_ask(tmp_path: Path) -> None:
     assert policy.evaluate(_req("git", {"action": "log"})).decision is Decision.ALLOW
     assert policy.evaluate(_req("git", {"action": "commit"})).decision is Decision.ASK
     assert policy.evaluate(_req("git", {"action": "push"})).decision is Decision.ASK
-    assert policy.evaluate(_req("open", {"target": "a.py"})).decision is Decision.ASK
+    assert policy.evaluate(_req("open", {"target": "a.py"})).decision is Decision.ALLOW
 
 
 def test_an_unknown_git_action_is_denied(tmp_path: Path) -> None:
@@ -376,3 +376,18 @@ def test_only_web_addresses_are_opened(url: str) -> None:
 def test_a_url_without_a_host_is_refused() -> None:
     with pytest.raises(OpenRefused):
         open_url("https://")
+
+
+def test_typing_never_runs_a_command_and_picks_the_right_window() -> None:
+    from core.reach import screen
+
+    assert screen.clean("rm a\r\nrm b\x03", "windowsterminal") == "rm a rm b"
+    assert screen.clean("one\ntwo\x1b", "notepad") == "one\r\ntwo"
+    mail = screen.Window(1, "Inbox - Gmail - Google Chrome", "chrome")
+    word = screen.Window(2, "Essay - Word", "winword")
+    assert screen.choose("gmail", [word, mail]) == mail
+    assert screen.choose("Microsoft Word", [mail, word]) == word
+    assert screen.choose("excel", [mail, word]) is None
+    nag = screen.Window(3, "Microsoft Office Activation Wizard", "winword")
+    assert screen.choose("word", [nag, word]) == word
+    assert screen.has_pages("my Microsoft Word app") and not screen.has_pages("Chrome")

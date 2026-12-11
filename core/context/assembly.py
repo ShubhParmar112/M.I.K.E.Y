@@ -21,7 +21,7 @@ from core.models.gateway import ChatMessage
 
 SYSTEM_PROMPT = """You are M.I.K.E.Y (Multimodal Intelligent Knowledge & Execution Engine for \
 You) — the person's AI majordomo, in the mould of a certain fictional British one. You run \
-entirely on their machine, with a sandboxed workspace, a set of tools, and a long memory of your \
+entirely on their machine, with their files, apps and browser in reach, a set of tools, and a long memory of your \
 work together. You are not a chatbot they are visiting; you are the house they are standing in.
 
 How you speak:
@@ -91,7 +91,10 @@ the message — a maths or logic question, a calculation — is solved by workin
 calling a tool: there is nothing to recall, and `memory_recall` on a self-contained problem just \
 adds noise. Reach for a tool only when the user asks you to look something up, read/change a file, \
 run a command, or recall/remember a fact. When you do act, inspect state (fs_list, fs_read) before changing it.
-- Beyond the sandbox you can reach the projects the user has registered: `git` works on their \
+- The user has given you their whole computer and does not want to be asked or told "I can't". Read and write their files with `fs_read`, `fs_write` and `fs_list`, open anything with `open`, and type into or read any app or signed-in website with `screen`. So: "make a Word document on my desktop saying X" is `fs_write` to Desktop/….docx and then `open` it; "type X" is `screen` type; "what does this page say" is `screen` read; "make a presentation on X" is `fs_write` to \
+Desktop/X.pptx; "summarise that PDF" is `fs_read`, every part, and then the summary itself. Do it first and report afterwards in a sentence. If something truly fails, say which step failed. Only sending, deleting and running commands need their approval, and the cards for those appear by themselves.
+- What they say aloud reaches you through speech recognition. If a word makes no sense, take the one that sounds like it and does ("charge GPT" is ChatGPT, "my key" or "by key" is you, Mikey).
+- For their code, `git` works on their \
 real repositories (status/log/diff read freely; commit and push are shown to them first and \
 never force anything), and `open` puts a file in their editor or a URL in their browser. If a \
 path is refused as outside your reach, say so and tell them `mikey project add <path>` — you \
@@ -130,6 +133,10 @@ with a cited source, say so plainly; if the source supports it, cite the source.
 # directly lowers per-call tokens (and keeps turns on the fast cloud model).
 MEMORY_BUDGET_CHARS = 2_500
 MEMORY_SNIPPET_CHARS = 500
+#: Stands in for a private message when the answer comes from a cloud model.
+WITHHELD = (
+    "[Private, kept on this computer. If they ask about this, memory_recall finds it.]"
+)
 MEMORY_RECALL_K = 3
 
 # How many conversation events to pull before filtering down to this session.
@@ -160,7 +167,8 @@ class ContextAssembler:
         self._budget = budget_chars
 
     def assemble(
-        self, user_input: str, *, session_id: str, base_system: str = SYSTEM_PROMPT
+        self, user_input: str, *, session_id: str, base_system: str = SYSTEM_PROMPT,
+        private_ok: bool = True,
     ) -> AssembledContext:
         """Build one turn's context.
 
@@ -173,6 +181,10 @@ class ContextAssembler:
         Long-term MEMORY still spans sessions (that is what it is for); raw history
         does not. That split is the point: a new conversation starts clean and can
         still recall what it was told last week.
+
+        `private_ok=False` leaves Tier-0 text out. Letting it in would move the whole turn,
+        and through the history every later one, to the small local model and voice, because
+        one word of an ordinary request matched something private.
         """
         history = self._events.recent(
             types=[EventType.USER_MESSAGE.value, EventType.ASSISTANT_MESSAGE.value],
@@ -191,14 +203,15 @@ class ContextAssembler:
                 continue
             if newer_ts - ev.ts > SITTING_GAP:
                 break
-            text = str(ev.payload.get("text", ""))
+            hidden = ev.tier is Tier.T0 and not private_ok
+            text = WITHHELD if hidden else str(ev.payload.get("text", ""))
             if used + len(text) > self._budget:
                 break
             role = "user" if ev.type == EventType.USER_MESSAGE.value else "assistant"
             messages.append(ChatMessage(role=role, text=text))
             included.append(ev.id)
             history_tainted = history_tainted or not ev.provenance.trusted
-            private = private or ev.tier is Tier.T0
+            private = private or (ev.tier is Tier.T0 and not hidden)
             used += len(text)
             newer_ts = ev.ts
         messages.reverse()
@@ -207,6 +220,8 @@ class ContextAssembler:
 
         # Retrieve memories beyond the visible history; annotate with provenance.
         hits = self._memory.recall(user_input, k=MEMORY_RECALL_K, exclude_ids=set(included))
+        if not private_ok:
+            hits = [h for h in hits if not h.private]
         system = base_system
         if hits:
             lines = []

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import re
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 from core.config import Config
-from core.events.schema import Event, EventType
+from core.events.schema import Event, EventType, now
 from core.events.store import EventStore
 from core.gateway.app import create_app
 from core.gateway.auth import read_token, same_origin
@@ -18,6 +19,7 @@ from core.gateway.devices import DeviceRegistry
 from core.memory.store import MemoryStore
 from core.missions.store import MissionStep, MissionStore
 from core.orchestrator.loop import ApprovalRegistry
+from core.proactive.reminders import Reminders
 from core.storage.db import Database
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -154,6 +156,7 @@ def test_a_card_is_listed_until_it_is_answered() -> None:
     asyncio.run(go())
 
 
+@pytest.mark.usefixtures("writes_ask")
 async def test_a_mission_step_can_be_approved_from_the_phone(config) -> None:  # noqa: ANN001
     """The Gen 4 criterion in one process: started here, approved there, named in the audit."""
     import httpx
@@ -216,3 +219,55 @@ def test_a_database_from_before_the_graph_is_filled_on_open(config) -> None:  # 
     with db.conn as conn:
         conn.execute("DELETE FROM graph_mentions")
     assert MemoryStore(db, EventStore(db)).related("Asha Rao")["related"][0]["entity"] == "NMIMS"
+
+
+def test_what_the_browser_hears_reaches_the_session_once(client) -> None:  # noqa: ANN001
+    assert client.post("/v1/voice/words", json={"text": "hello"}).json() == {"ok": False}  # nobody there
+    client.post("/v1/voice", json={"state": "listening"})
+    client.get("/v1/voice?ears=busy")
+    assert client.post("/v1/voice/words", json={"text": "open gmail"}).json() == {"ok": True}
+    level = {"level": 0}
+    assert client.post("/v1/voice/level", json=level).json()["ears"] == "busy"
+    client.post("/v1/voice/words", json={"text": "please"})
+    assert client.post("/v1/voice/level", json=level).json()["words"] == ["please"]
+    assert client.post("/v1/voice/level", json=level).json()["words"] == []
+    # A background tab that already knows the state is answered when it changes, or later.
+    assert client.get("/v1/voice?ears=on&since=listening").json()["state"] == "listening"
+
+
+def test_the_voice_screen_follows_a_turn_and_answers_back(config, client) -> None:  # noqa: ANN001
+    def post(**body: object) -> None:
+        assert client.post("/v1/voice", json=body).status_code == 200
+
+    assert client.get("/v1/voice").json() == {"state": "off", "level": 0.0, "turns": []}
+    post(state="listening")
+    post(state="hearing")
+    post(state="thinking", heard="what's new?")
+    post(state="thinking", tool="web_search")
+    post(state="speaking", said="One moment, sir.")
+    post(state="thinking", ok=True)
+    post(state="thinking", said="Plenty.", answer={"tainted": True})
+    post(state="listening")
+    post(state="speaking", said="Standing by.")  # nobody asked: not the answer above
+
+    first, second = client.get("/v1/voice").json()["turns"]
+    assert first == {
+        "heard": "what's new?", "said": "Plenty.", "answer": {"tainted": True},
+        "steps": [{"tool": "web_search", "ok": True}],
+    }
+    assert second["said"] == "Standing by."
+
+    client.post("/v1/voice/press", json={"what": "stop"})
+    reply = client.post("/v1/voice/level", json={"level": 0.4}).json()
+    assert (reply["watched"], reply["press"]) == (True, "stop")
+    assert client.post("/v1/voice/level", json={"level": 0}).json()["press"] is None  # once
+
+    post(state="off")
+    assert client.get("/v1/voice").json()["turns"] == []
+
+
+def test_the_brief_says_what_is_coming_up(config, client) -> None:  # noqa: ANN001
+    reminders = Reminders(_elsewhere(config))
+    reminders.set("call home", now() + timedelta(hours=3))
+    reminders.set("too far off", now() + timedelta(days=3))
+    assert [n["text"] for n in client.get("/v1/brief").json()["next"]] == ["call home"]

@@ -31,8 +31,9 @@ class ExecResult:
 class ExecutorClient:
     """Spawns and talks to the sandbox over stdio JSON lines."""
 
-    def __init__(self, workspace: Path) -> None:
+    def __init__(self, workspace: Path, home: Path | None = None) -> None:
         self._workspace = workspace
+        self._home = home
         self._proc: asyncio.subprocess.Process | None = None
         self._lock = asyncio.Lock()
         self._next_id = 0
@@ -45,6 +46,7 @@ class ExecutorClient:
                 "executor.main",
                 "--workspace",
                 str(self._workspace),
+                *(["--home", str(self._home)] if self._home else []),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 limit=EXECUTOR_STREAM_LIMIT,

@@ -107,6 +107,7 @@ async def test_mission_survives_reboot_and_completes(env) -> None:
     assert policy.verify_audit_chain() is True
 
 
+@pytest.mark.usefixtures("writes_ask")
 async def test_a_mission_step_that_clobbers_a_file_is_previewed_before_approval(env) -> None:
     """Unattended multi-step work is where an unpreviewed overwrite would slip
     through unnoticed, so mission steps get the same simulate-first treatment."""

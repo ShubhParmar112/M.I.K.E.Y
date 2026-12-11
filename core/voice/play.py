@@ -24,6 +24,8 @@ class Player:
     def __init__(self) -> None:
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        #: How loud what is playing is now, 0 to 1.
+        self.level = 0.0
 
     def play(self, audio: bytes, blocking: bool = True) -> None:
         """Play encoded audio (WAV, MP3 — whatever libsndfile decodes)."""
@@ -64,7 +66,10 @@ class Player:
             for start in range(0, len(data), block):
                 if self._stop.is_set():
                     break
-                stream.write(np.ascontiguousarray(data[start : start + block]))
+                chunk = np.ascontiguousarray(data[start : start + block])
+                self.level = min(1.0, float(np.sqrt(np.mean(np.square(chunk)))) * 5)
+                stream.write(chunk)
+        self.level = 0.0
 
     def stop(self) -> None:
         """Cut playback off now."""

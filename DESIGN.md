@@ -10,7 +10,7 @@ Source of truth for `apps/web/`. Update it when a token or rule changes.
 ## 2. Direction
 - **References:** Linear (near-black canvas, hairline borders, dense hierarchy), Vercel (strict grid, mono captions).
 - **Character:** a calm instrument panel. Colour means state, never decoration.
-- **Not:** a hologram, a glow, a chat toy with bubbles and avatars.
+- **Not:** a chat toy with bubbles and avatars. No glow either, with one exception: the reactor in the voice view, and the light it throws on that room.
 
 ## 3. Tokens
 | Token | Dark | Light | Use |
@@ -30,15 +30,17 @@ Source of truth for `apps/web/`. Update it when a token or rule changes.
 
 - **Type:** system sans; system mono for ids, arguments, diffs. 13 / 15 / 18 / 24 px. Body 15/1.55. Titles weight 600, tracking -0.01em.
 - **Space:** 4, 8, 12, 16, 24, 32. **Radius:** 8 for cards and controls, nothing else.
-- **Motion:** 120 ms colour changes only; none with reduced motion.
+- **Motion:** 120 ms colour changes only; none with reduced motion. Exceptions, all in the voice view: the reactor, and an answer rising in over 360 ms (`--ease`). With reduced motion the reactor only redraws the sound.
 
 ## 4. Components
 - **Approval card:** tool, plain summary, effect line (destructive in `--bad`), arguments, diff, reason, critic note, then Deny, Approve once, Approve for this session. No button is focused by default.
 - **Reply:** left-aligned text, no bubble. Its marks sit above the text, in words: untrusted content, checked, could not be checked, failed check, answered by.
-- **Nav:** text labels. A count beside Approvals when any are waiting.
+- **Reactor** (`reactor.js`): the only thing that glows. An arc reactor seen in 3D, leaning and swaying: ten wound coils in a machined ring, a tube of light inside them, and an atom for a core, whose electrons circle faster the busier it is. Dark metal, copper windings, and two colours of light: the state's own and the one it is paired with, which marks the clamps, every other orbit and the outer rings. Around it runs a recording of the last ten seconds of sound, newest at the top, running clockwise: the room while it listens, its own voice while it speaks. Outside that are instruments that each measure something: sixty ticks for the seconds, an arc each for minutes and hours, the battery on the left (red under 20 %), loudness on the right. A slow radar, thin haze and sparks fill the gap between. A thin gold trim runs round the ring, light comes out through the gaps between the coils, and the outermost ring changes colour like an oil film. Off and asleep it is an unlit machine: bare metal, no instruments, nothing turning. Woken, the light runs round it clockwise. Bright blue and violet when listening, cyan and green when speaking, amber and rose with a chasing light when busy. The state is always written under it. Without WebGL it is a plain ring.
+- **Voice view:** a dark room in both themes (`--canvas` `#07080a`), holding one light. Awake, the room takes on its colour (`--light`, a 900 ms fade). No cards, only headed lists with a hairline. Left: the time, what is coming up, what it runs on. Right: approvals first, then steps, sources, what to know before believing it, earlier exchanges. The answer is 22 to 32 px; past 110 characters it is 18 px, left-aligned, and scrolls in its own space with a visible bar, never under the buttons. The ring and the buttons never move, whatever is said.
+- **Nav:** text labels. Along the top in the voice view. A count beside Approvals when any are waiting.
 
 ## 5. Layout
-Sidebar 200 px plus a 760 px column from 800 px up. Below that, a bottom bar with the same five items, and the composer above it. Touch targets at least 44 px.
+Sidebar 200 px plus a 760 px column from 800 px up. Below that, a bottom bar with the same six items, and the composer above it. Touch targets at least 44 px.
 
 ## 6. Accessibility
 AA contrast in both themes. Visible focus ring. New approvals announced politely. State always has words, never colour alone.

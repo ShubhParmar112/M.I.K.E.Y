@@ -682,7 +682,7 @@ def test_an_unanswered_voice_approval_is_denied_not_left_hanging() -> None:
         cli.send_approval = lambda client, aid, approved, scope: sent.append(  # type: ignore[assignment]
             (aid, approved, scope)
         )
-        cli._await_key = lambda options, timeout_s: None  # nobody pressed anything
+        cli._await_key = lambda options, timeout_s, answered: None  # nobody pressed anything
         cli._handle_approval(
             _Client(),  # type: ignore[arg-type]
             {"approval_id": "a1", "tool": "run_command", "args": {}, "reason": "r"},
@@ -710,7 +710,7 @@ def test_a_voice_approval_accepts_a_single_keypress() -> None:
         for key, expected in (("y", (True, "once")), ("n", (False, "once")),
                               ("s", (True, "session"))):
             sent.clear()
-            cli._await_key = lambda options, timeout_s, _k=key: _k  # type: ignore[assignment]
+            cli._await_key = lambda options, timeout_s, answered, _k=key: _k  # type: ignore[assignment]
             cli._handle_approval(
                 object(),  # type: ignore[arg-type]
                 {"approval_id": "a1", "tool": "fs_write", "args": {}, "reason": "r"},
@@ -948,3 +948,20 @@ def test_without_a_timeout_it_promises_nothing_about_silence() -> None:
     spoken = approval_announcement("fs_write", "rule")
     assert "terminal" in spoken
     assert "seconds" not in spoken
+
+
+@pytest.mark.parametrize("said", [
+    "bye bye Mikey", "alright by key bye-bye", "alright, bye-bye, my key.", "sleep", "Go to sleep, Mikey",
+    "good night", "okay thanks goodbye",
+])
+def test_every_way_of_saying_goodbye_puts_it_to_sleep(said: str) -> None:
+    assert _awake(said).decision is Decision.SLEEP
+    assert _asleep(said).decision is Decision.IGNORE  # and it stays asleep
+
+
+def test_names_the_recogniser_does_not_know_are_put_right() -> None:
+    assert _asleep("hey my key").decision is Decision.WAKE
+    assert _awake("open charge GPT").text == "open ChatGPT"
+    for said in ("sleep tips for exams", "where is my key", "my key is lost"):
+        heard = _awake(said)
+        assert (heard.decision, heard.text) == (Decision.SPEAK_TO_MIKEY, said)

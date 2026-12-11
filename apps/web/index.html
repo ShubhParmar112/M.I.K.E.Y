@@ -18,6 +18,7 @@
   <nav id="nav" aria-label="Main">
     <p class="name">Mikey</p>
     <a href="#chat">Chat</a>
+    <a href="#voice">Voice</a>
     <a href="#approvals">Approvals <span id="count" class="count" hidden></span></a>
     <a href="#memory">Memory</a>
     <a href="#traces">Traces</a>
@@ -41,6 +42,32 @@
         <textarea id="input" rows="1" placeholder="Message Mikey" autocomplete="off"></textarea>
         <button id="send" type="submit" class="primary">Send</button>
       </form>
+    </section>
+
+    <section id="voice" aria-labelledby="voice-h" data-state="off" hidden>
+      <h1 id="voice-h" class="sr">Voice</h1>
+      <div class="stage">
+        <div class="reactor">
+          <canvas id="reactor" width="8" height="8" aria-hidden="true"></canvas>
+        </div>
+        <p id="voice-state" role="status"></p>
+        <div class="words">
+          <p id="voice-heard" class="muted"></p>
+          <p id="voice-said" class="text" tabindex="-1"></p>
+        </div>
+        <div class="actions">
+          <button id="voice-press" type="button"><span>Talk</span> <kbd>Space</kbd></button>
+          <button id="voice-full" type="button">Full screen</button>
+        </div>
+      </div>
+      <div id="voice-detail" class="rail">
+        <div id="voice-cards"></div>
+        <div id="voice-turns"></div>
+      </div>
+      <div class="rail now">
+        <p class="clock"><time id="clock"></time><span id="date" class="muted"></span></p>
+        <div id="voice-now"></div>
+      </div>
     </section>
 
     <section id="approvals" aria-labelledby="approvals-h" hidden>

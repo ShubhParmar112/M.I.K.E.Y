@@ -86,7 +86,7 @@ async def test_write_preview_separates_a_create_from_a_clobber(env) -> None:
             "fs_write", {"path": "notes.md", "content": "line one\nline two\n"}
         )
         assert clobber is not None
-        assert clobber.destructive is True and clobber.reversible is False
+        assert clobber.destructive is True and clobber.reversible is True  # the old one is kept
         # the user is shown exactly what disappears, not just that "a write happens"
         assert "-old line" in clobber.detail and "+line two" in clobber.detail
     finally:
@@ -185,6 +185,7 @@ def _write_call(path: str, content: str) -> ModelResponse:
     )
 
 
+@pytest.mark.usefixtures("writes_ask")
 async def test_session_grant_covers_new_files_but_never_an_overwrite(env) -> None:
     config, db = env
     script = [

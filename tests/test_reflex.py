@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -22,7 +23,7 @@ from core.policy.engine import ACTION_RULES, Decision, PolicyEngine
 from core.proactive.agenda import meetings
 from core.proactive.discipline import Attention, may_speak
 from core.proactive.nudge import NudgeStore
-from core.reach import computer
+from core.reach import computer, files
 from core.reflex.reflex import TOOL, Reflex
 from core.reflex.when import Past, find, say
 from core.storage.db import Database
@@ -39,9 +40,28 @@ def events(tmp_path: Path) -> EventStore:
 
 
 @pytest.fixture
-def reflex(events: EventStore, monkeypatch: pytest.MonkeyPatch) -> Reflex:
+def home(tmp_path: Path) -> Path:
+    """Somebody's folders, oldest file first."""
+    made = [
+        "Downloads/ZoomInstaller.exe", "Downloads/Resume_old.pdf", "Documents/college/My Resume.docx",
+        "Desktop/report.bat", "Desktop/DataScience Notes.pdf", "Documents/app/node_modules/budget.pdf",
+        "Downloads/photo.crdownload", "Downloads/Resume/cover.txt",
+    ]
+    for age, name in enumerate(made):
+        path = tmp_path / "home" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x")
+        os.utime(path, (1_000_000 + age, 1_000_000 + age))
+    return tmp_path / "home"
+
+
+@pytest.fixture
+def reflex(events: EventStore, home: Path, monkeypatch: pytest.MonkeyPatch) -> Reflex:
     monkeypatch.delenv("MIKEY_PLACE", raising=False)
-    return Reflex(Config(), events, apps=lambda: APPS, clock=lambda: WED)
+    return Reflex(
+        Config(), events, apps=lambda: APPS, clock=lambda: WED,
+        find_file=lambda wanted: files.find(wanted, home),
+    )
 
 
 # --- times -------------------------------------------------------------------
@@ -121,6 +141,95 @@ def test_every_request_has_a_rule_and_something_that_does_it() -> None:
     assert set(ACTION_RULES[TOOL].values()) == {Decision.ALLOW}
     for action in ACTION_RULES[TOOL]:
         assert callable(getattr(Reflex, f"_{action}")), action
+
+
+@pytest.mark.parametrize(
+    ("said", "action", "found"),
+    [
+        ("Alright, I want you to open a new tab in this browser and Search for GB", "web_search", "GB"),
+        ("open chrome and search for cricket score", "web_search", "cricket score"),
+        ("open a new tab", "open_site", "https://www.google.com"),
+        ("open my gmail account", "open_site", "https://mail.google.com"),
+        ("go to LinkedIn", "open_site", "https://www.linkedin.com"),
+        # The website, though GitHub Desktop and Chrome both have the word in their names.
+        ("open github", "open_site", "https://github.com"),
+        ("open google", "open_site", "https://www.google.com"),
+        ("open w3schools.com", "open_site", "https://w3schools.com"),
+        ("open the NMIMS website", "web_search", "NMIMS"),
+        ("open whatsapp", "open_app", "wa"),
+        ("open github desktop", "open_app", "gh"),
+        ("open my downloads folder", "open_file", "Downloads"),
+        ("open my resume", "open_file", "My Resume.docx"),
+        ("open the resume folder", "open_file", "Resume"),
+        ("open the resume pdf", "open_file", "Resume_old.pdf"),
+        ("open data science notes", "open_file", "DataScience Notes.pdf"),
+        ("open the zoom installer from my downloads", "open_file", "ZoomInstaller.exe"),
+        ("could you put the calculator up for me", "open_app", "calc"),
+        ("show me my downloads", "open_file", "Downloads"),
+        ("open the last file I downloaded", "open_file", "Resume_old.pdf"),
+    ],
+)
+def test_apps_sites_and_files_open_by_name(
+    reflex: Reflex, said: str, action: str, found: str
+) -> None:
+    APPS.update({"GitHub Desktop": "gh", "WhatsApp": "wa"})
+    request = reflex.hear(said)
+    assert request is not None and request.action == action
+    value = next(request.args[k] for k in ("q", "url", "id", "path") if k in request.args)
+    assert (Path(value).name if action == "open_file" else value) == found
+
+
+def test_folders_are_walked_one_inside_the_other(
+    reflex: Reflex, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    year = home / "Documents/YEAR 4"
+    for name in ("Semester VII/Optimaization Methods", "Semester VIII"):
+        (year / name).mkdir(parents=True)
+    # A newer one of the same name elsewhere is not the one on the screen.
+    (home / "Desktop/Semester VII").mkdir(parents=True)
+    went: list[Path] = []
+    monkeypatch.setattr(files, "shown", None)
+    monkeypatch.setattr(files.sys, "platform", "win32")
+    monkeypatch.setattr(files, "_browse", lambda p: went.append(p) or True)
+
+    assert reflex.hear("let's go into semester 7") is None  # nothing is open yet
+    _ask(reflex, "open the year four folder")
+    _ask(reflex, "go into semester 7 folder")
+    _ask(reflex, "I wanted you to go into the optimization method")
+    assert went == [year, year / "Semester VII", year / "Semester VII/Optimaization Methods"]
+    assert reflex.hear("let's go into detail about sorting") is None
+    monkeypatch.setattr(files, "shown", year)
+    assert reflex.hear("go into semester 9") is None
+
+
+def test_several_things_open_together_or_not_at_all(
+    reflex: Reflex, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened: list[str] = []
+    monkeypatch.setattr(computer, "launch", opened.append)
+    monkeypatch.setattr("core.reflex.reflex.open_url", lambda url: opened.append(url) or files.OpenResult(True, ""))
+    assert _ask(reflex, "open gmail, github and calculator") == "Opening gmail and github and Calculator, sir."
+    assert opened == ["https://mail.google.com", "https://github.com", "calc"]
+    assert reflex.hear("open gmail and write to my professor") is None
+
+
+def test_a_program_runs_only_when_it_was_asked_for_as_one(
+    reflex: Reflex, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[str] = []
+    shown: list[str] = []
+    monkeypatch.setattr(files.sys, "platform", "win32")
+    monkeypatch.setattr(files.os, "startfile", lambda p, cwd="": started.append(p), raising=False)
+    monkeypatch.setattr(files, "show", lambda p: shown.append(p.name) or files.OpenResult(True, "x"))
+    monkeypatch.setattr(files, "editor_command", lambda: None)
+
+    assert reflex.hear("open zoom installer exe files please now") is None  # no such name
+    assert reflex.hear("open zoominstaller") is None  # a program, and nothing said so
+    _ask(reflex, "open report")  # a script: never run, whoever asks
+    files.open_file(home / "Downloads/ZoomInstaller.exe", run=False)  # what a model gets
+    assert started == [] and shown == ["report.bat", "ZoomInstaller.exe"]
+    _ask(reflex, "run the zoom installer")
+    assert [Path(p).name for p in started] == ["ZoomInstaller.exe"]
 
 
 # --- what is done ------------------------------------------------------------

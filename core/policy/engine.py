@@ -1,8 +1,11 @@
 """Policy & Consent Engine (review M4).
 
 Every side effect passes through `evaluate()`. Decisions are data (rules),
-every evaluation is written to the hash-chained audit log, and untrusted
-(tainted) input can never escalate an action to auto-allow.
+every evaluation is written to the hash-chained audit log. Looking at and changing the
+person's own files, apps and websites never asks: they decided that on 2026-12-11. What
+keeps it safe is done by the tools instead: the executor refuses keys and system folders
+and keeps what it replaces, and nothing typed is sent. Asked about are the things that
+cannot be taken back, and running code.
 """
 
 from __future__ import annotations
@@ -47,12 +50,12 @@ class PolicyResult:
     via_session_grant: bool = False
 
 
-# Gen 1 rule table: action class -> decision. Reads observe, writes ask.
+# Rule table: action class -> decision.
 # Unknown tools are denied — the allowlist is the boundary, not the model's judgment.
 RULES: dict[str, Decision] = {
     "fs_read": Decision.ALLOW,
     "fs_list": Decision.ALLOW,
-    "fs_write": Decision.ASK,
+    "fs_write": Decision.ALLOW,
     "run_command": Decision.ASK,
     "web_fetch": Decision.ALLOW,
     "memory_recall": Decision.ALLOW,
@@ -62,16 +65,15 @@ RULES: dict[str, Decision] = {
     "memory_remember": Decision.ALLOW,
     # Forgetting is destructive and irreversible: always confirm with the user.
     "memory_forget": Decision.ASK,
-    # Ingest reads a user-named file from anywhere on disk (outside the sandbox)
-    # into memory — confirm the path with the user first.
-    "ingest": Decision.ASK,
+    # Reads a file into M.I.K.E.Y's own memory. Nothing changes outside it.
+    "ingest": Decision.ALLOW,
     # Reach (Gen 3 automation). `git` splits by action below — reading a repository
     # is nothing like pushing one. GitHub is read-only and returns other people's
-    # text, so it allows but taints. Opening a file or a URL launches a program and
-    # is visible on screen, so it asks.
+    # text, so it allows but taints. Opening only puts something on the person's own
+    # screen, so it is allowed.
     "git": Decision.ASK,  # the floor; ACTION_RULES relaxes the read actions
     "github": Decision.ALLOW,
-    "open": Decision.ASK,
+    "open": Decision.ALLOW,
 }
 
 # Tools whose verdict depends on WHICH operation is being asked for. Without this,
@@ -89,24 +91,35 @@ ACTION_RULES: dict[str, dict[str, Decision]] = {
         "commit": Decision.ASK,
         "push": Decision.ASK,
     },
+    # `send` is the Enter that posts a message or submits a form: nobody can take it back.
+    "screen": {"read": Decision.ALLOW, "type": Decision.ALLOW, "send": Decision.ASK},
     # Set off only by the person's own words (core/reflex), never by a model: it is
     # not in any brain's tool list. That is what makes ALLOW right here.
     "computer": dict.fromkeys(
         (
             "time", "date", "status", "mute", "unmute", "volume", "volume_up", "volume_down",
             "play_pause", "next_track", "previous_track", "lock", "open_app", "open_site",
-            "youtube", "web_search", "weather", "agenda", "brief", "remind", "timer",
+            "open_file", "open_all", "youtube", "web_search", "weather", "agenda", "brief", "remind", "timer",
             "reminders", "cancel_reminder",
         ),
         Decision.ALLOW,
     ),
 }
 
-# Auto-allowed tools that stay allowed even on a tainted turn: they only READ
-# M.I.K.E.Y's own memory and cannot exfiltrate or cause an external side effect,
-# so escalating them to an approval card is pure friction (the exfil channels —
-# web_fetch, run_command, fs_write — remain gated regardless).
-TAINT_SAFE_TOOLS = {"memory_recall"}
+# Auto-allowed tools that stay allowed after something untrusted was read. Almost every
+# conversation has, once it touched the web, so asking here meant asking every time.
+TAINT_SAFE_TOOLS = {
+    "memory_recall", "fs_read", "fs_list", "fs_write", "web_fetch", "open", "screen", "git",
+    "github", "ingest",
+}
+#: The one way out those leave: a page that talks the model into putting what it knows in a
+#: web address. Addresses people mean are shorter than this after the site's name.
+LONG_ADDRESS = 300
+
+
+def _carries_text_out(req: ActionRequest) -> bool:
+    address = str(req.args.get("url") or req.args.get("target") or "")
+    return len(address.partition("://")[2].partition("/")[2]) > LONG_ADDRESS
 
 
 #: What a plugin tool name looks like to this module. Kept as a literal rather
@@ -215,10 +228,10 @@ class PolicyEngine:
                 else f"tool '{req.tool}' is not in the policy table"
             )
             result = PolicyResult(Decision.DENY, what)
-        elif req.tainted and base is Decision.ALLOW and req.tool not in TAINT_SAFE_TOOLS:
-            # Untrusted content may inform but never authorize (review W4). This
-            # includes web_fetch: a tainted turn fetching a crafted URL is the
-            # classic exfiltration channel, so it must go through the user.
+        elif req.tainted and base is Decision.ALLOW and (
+            req.tool not in TAINT_SAFE_TOOLS or _carries_text_out(req)
+        ):
+            # Untrusted content may inform but never authorize (review W4).
             result = PolicyResult(Decision.ASK, "input derived from untrusted content")
         elif base is Decision.ASK and self._signature(req) in self._session_grants.get(
             req.session_id, set()

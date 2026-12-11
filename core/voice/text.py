@@ -60,10 +60,16 @@ _MATH: tuple[tuple[re.Pattern[str], str], ...] = (
 _SENTENCE_END = re.compile(r"(?<=[.!?।])\s+")
 
 
+#: A list of links after the answer is for reading, not for hearing.
+_SOURCES = re.compile(r"\n+\W*Sources?\W*:.*\Z", re.DOTALL | re.IGNORECASE)
+_LINK = re.compile(r"\[([^\]]+)\]\([^)\s]+\)")
+
+
 def _strip_markup(text: str) -> tuple[str, list[str]]:
     """Remove what cannot be spoken, collecting a note for each kind removed."""
     notes: list[str] = []
 
+    text = _LINK.sub(r"\1", _SOURCES.sub("", text))
     if _CODE_FENCE.search(text):
         notes.append("there's a code block on screen")
         text = _CODE_FENCE.sub(" ", text)

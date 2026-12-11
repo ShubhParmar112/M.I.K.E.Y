@@ -90,8 +90,13 @@ class Config:
     anthropic_model: str = field(
         default_factory=lambda: os.environ.get("MIKEY_MODEL", "claude-sonnet-5")
     )
+    # MIKEY_PROVIDER=claude: the Claude Code login on this computer, no API key.
+    # "sonnet" and "haiku" follow the latest model of that name.
+    claude_model: str = field(default_factory=lambda: os.environ.get("MIKEY_CLAUDE_MODEL", "sonnet"))
     ollama_base_url: str = field(
-        default_factory=lambda: os.environ.get("MIKEY_OLLAMA_URL", "http://localhost:11434")
+        # Not "localhost": Windows tries IPv6 first, where Ollama is not listening, and
+        # that cost two seconds on every call.
+        default_factory=lambda: os.environ.get("MIKEY_OLLAMA_URL", "http://127.0.0.1:11434")
     )
     # "auto" resolves at startup to the best model actually pulled (see
     # LOCAL_MODEL_PREFERENCE). Name one explicitly with MIKEY_OLLAMA_MODEL to pin it.

@@ -311,8 +311,12 @@ class EdgeSynth:
 
         try:
             audio = asyncio.run(_render())
-        except Exception as exc:  # noqa: BLE001 — any network/protocol failure is the same to us
-            raise SynthUnavailable(f"neural voice unreachable: {exc}") from exc
+        except Exception:  # noqa: BLE001 — any network/protocol failure is the same to us
+            # Once more: a dropped connection should not change the voice mid-conversation.
+            try:
+                audio = asyncio.run(_render())
+            except Exception as exc:  # noqa: BLE001
+                raise SynthUnavailable(f"neural voice unreachable: {exc}") from exc
         if not audio:
             raise SynthUnavailable("neural voice returned no audio")
         return audio

@@ -1,10 +1,13 @@
-"""Hearing: microphone in, text out — entirely on this machine.
+"""Hearing: microphone in, text out.
 
-Speech recognition runs locally (faster-whisper on the CPU) rather than through a
-cloud speech API, and not only for privacy: a microphone is the one input that
-picks things up you did not mean to send. Whatever is said in this room stays in
-it unless the turn itself goes to a cloud model, which the existing tier rules
-already govern.
+Speech recognition here runs locally (faster-whisper on the CPU), because a
+microphone is the one input that picks things up you did not mean to send.
+
+The voice screen can hear too, through Chrome's own recognition, which is far more
+accurate and sends the sound to Google. That is the person's choice, made on that
+screen, and it only runs while M.I.K.E.Y is awake: waiting for its name is always done
+here. What it hears arrives as `Microphone.words`, and when nothing arrives the sound
+recorded here is transcribed as before.
 
 Recording stops on silence rather than on a keypress. Having to press a key to
 stop talking is the difference between a conversation and a walkie-talkie.
@@ -12,7 +15,13 @@ stop talking is the difference between a conversation and a walkie-talkie.
 
 from __future__ import annotations
 
+import contextlib
+import queue
+import re
 import threading
+import time
+from collections import deque
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -21,14 +30,19 @@ from core.voice.language import SPOKEN_LANGUAGES
 SAMPLE_RATE = 16_000  # what Whisper expects; resampling later would only lose fidelity
 BLOCK_MS = 30
 
-# Speech is roughly two orders of magnitude louder than room tone. This threshold
-# is on RMS amplitude of float32 samples and is deliberately low: the cost of
-# picking up a quiet sentence is nothing, the cost of missing one is repeating
-# yourself.
-SILENCE_RMS = 0.012
+# Speech is this many times louder than the room, within sane limits. These are RMS
+# amplitudes of float32 samples.
+OVER_ROOM = 2.6
+QUIETEST_RMS, LOUDEST_RMS = 0.004, 0.05
+RELEASE = 0.6
+# How long it has to stay loud to be a word starting rather than a click, how much
+# from before that is kept, and how much has to be loud in all.
+START_S = 0.09
+PRE_ROLL_S = 0.5
+MIN_VOICED_S = 0.24
 # How long a pause has to last before it counts as "finished talking". Shorter and
 # it cuts you off mid-thought; longer and every exchange has a dead second in it.
-SILENCE_HANG_S = 1.2
+SILENCE_HANG_S = 0.9
 # Give up waiting for speech that never comes.
 MAX_WAIT_S = 20.0
 MAX_UTTERANCE_S = 60.0
@@ -37,6 +51,10 @@ MAX_UTTERANCE_S = 60.0
 # which never returns nothing — it returns "Thank you.", "¡Vuelo!", or a line of
 # Gurmukhi. "Hey Mikey" takes about 0.8s, so this has room to spare.
 MIN_SPEECH_S = 0.5
+# How long to give the browser to say what it heard before working it out here, and how
+# long after its last words another piece of the same sentence may follow.
+BROWSER_S = 2.5
+SETTLE_S = 0.5
 
 
 class MicrophoneUnavailable(RuntimeError):
@@ -97,8 +115,13 @@ class WhisperTranscriber:
         compute_type: str = "int8",
         language: str = "auto",
         written: str = "en",
+        prompt: str = "",
     ) -> None:
         self._model_name = model
+        # What to expect, in Whisper's own style. Without it "Hey Mikey" in an Indian
+        # accent came back as "my teeth" and "in my key": measured over four voices and
+        # 32 clips, the name was heard 22 times without this and 32 times with it.
+        self._prompt = prompt
         self._compute_type = compute_type
         # An English-only model can only ever answer "en"; pinning anything else
         # would silently produce nonsense rather than an error.
@@ -169,6 +192,7 @@ class WhisperTranscriber:
             "vad_filter": True,
             # Always pinned now, never left to auto: see `_choose_language`.
             "language": language,
+            "initial_prompt": self._prompt or None,
         }
         try:
             segments, info = self._model.transcribe(audio.flatten(), **options)
@@ -184,62 +208,156 @@ class WhisperTranscriber:
         return Transcript(text=text, language=language, confidence=confidence)
 
 
+class Loudness:
+    """Whether a block of sound is louder than this room usually is.
+
+    Relative rather than fixed: a set level is deaf to a quiet microphone, and next
+    to a fan it never hears the end of a sentence. The quietest tenth of the last
+    few seconds is the room, because even fast speech has gaps in it.
+    """
+
+    def __init__(self) -> None:
+        self._recent: deque[float] = deque(maxlen=int(6000 / BLOCK_MS))
+        self.threshold = LOUDEST_RMS
+
+    def loud(self, level: float, speaking: bool) -> bool:
+        self._recent.append(level)
+        if len(self._recent) < 10:
+            return False  # the first third of a second, once: learning the room
+        room = sorted(self._recent)[len(self._recent) // 10]
+        self.threshold = min(max(room * OVER_ROOM, QUIETEST_RMS), LOUDEST_RMS)
+        # Ending takes a clearer drop than starting, so a soft syllable does not.
+        return level >= self.threshold * (RELEASE if speaking else 1.0)
+
+
 class Microphone:
-    """Records one utterance: waits for speech, then stops when it ends."""
+    """Records one utterance: waits for speech, then stops when it ends.
 
-    def __init__(
-        self,
-        samplerate: int = SAMPLE_RATE,
-        silence_rms: float = SILENCE_RMS,
-        hang_s: float = SILENCE_HANG_S,
-    ) -> None:
+    The microphone stays open between utterances. Working out what was said takes a
+    couple of seconds, and a name called during them used to be lost.
+    """
+
+    def __init__(self, samplerate: int = SAMPLE_RATE, hang_s: float = SILENCE_HANG_S) -> None:
         self._samplerate = samplerate
-        self._silence = silence_rms
         self._hang = hang_s
+        self._loudness = Loudness()
+        self._stream: Any = None
+        #: How loud the room is now, 0 to 1. A fifth is where a sound counts as speech.
+        self.level = 0.0
+        #: Set from another thread to stop waiting for somebody to speak.
+        self.called = threading.Event()
+        #: What the voice screen is hearing with: "off", "on", or "busy" mid-sentence.
+        self.browser = "off"
+        #: What it heard, from another thread.
+        self.words: queue.Queue[str] = queue.Queue()
+        # Bounded: after a long answer only the last half minute is worth hearing.
+        self._blocks: queue.Queue[Any] = queue.Queue(maxsize=int(30_000 / BLOCK_MS))
 
-    def record(self, max_wait_s: float = MAX_WAIT_S) -> Any:
-        """Capture one utterance as a float32 array. Empty array if nothing was said."""
+    def _open(self) -> None:
+        if self._stream is not None:
+            return
         try:
-            import numpy as np
             import sounddevice as sd
         except (ImportError, OSError) as exc:
             raise MicrophoneUnavailable(f"no microphone support: {exc}") from exc
 
-        block = int(self._samplerate * BLOCK_MS / 1000)
-        collected: list[Any] = []
-        speaking = False
-        silent_for = 0.0
-        waited = 0.0
-        step = BLOCK_MS / 1000
+        def keep(chunk: Any, *_: Any) -> None:
+            if self._blocks.full():
+                with contextlib.suppress(queue.Empty):
+                    self._blocks.get_nowait()
+            self._blocks.put_nowait(chunk.copy())
 
         try:
-            with sd.InputStream(
-                samplerate=self._samplerate, channels=1, dtype="float32", blocksize=block
-            ) as stream:
-                while True:
-                    chunk, _overflowed = stream.read(block)
-                    level = float(np.sqrt(np.mean(np.square(chunk))))
-                    if level >= self._silence:
-                        speaking = True
-                        silent_for = 0.0
-                        collected.append(chunk.copy())
-                    elif speaking:
-                        silent_for += step
-                        collected.append(chunk.copy())  # keep the tail of the word
-                        if silent_for >= self._hang:
-                            break
-                    else:
-                        waited += step
-                        if waited >= max_wait_s:
-                            break
-                    if len(collected) * step >= MAX_UTTERANCE_S:
-                        break
+            self._stream = sd.InputStream(
+                samplerate=self._samplerate, channels=1, dtype="float32",
+                blocksize=int(self._samplerate * BLOCK_MS / 1000), callback=keep,
+            )
+            self._stream.start()
         except Exception as exc:  # noqa: BLE001 — backend errors vary
+            self._stream = None
             raise MicrophoneUnavailable(f"could not record: {exc}") from exc
 
-        if not collected:
-            return np.zeros((0, 1), dtype="float32")
-        return np.concatenate(collected)
+    def forget(self) -> None:
+        """Drop what was heard while nobody was listening, such as our own voice."""
+        with contextlib.suppress(queue.Empty):
+            while True:
+                self._blocks.get_nowait()
+
+    def told(self) -> str:
+        """What the browser heard, once it has finished. Empty when it heard nothing."""
+        parts: list[str] = []
+        start = time.monotonic()
+        ends = start + (BROWSER_S if self.browser != "off" else 0.0)
+        while not self.words.empty() or time.monotonic() < ends:
+            try:
+                parts.append(self.words.get(timeout=0.05))
+                ends = time.monotonic() + SETTLE_S
+            except queue.Empty:
+                if self.browser == "busy" and time.monotonic() - start < MAX_UTTERANCE_S:
+                    ends = max(ends, time.monotonic() + SETTLE_S)
+        return " ".join(parts).strip()
+
+    def record(self, max_wait_s: float = MAX_WAIT_S) -> Any:
+        """Capture one utterance as a float32 array. Empty array if nothing was said."""
+        self._open()
+
+        def blocks() -> Iterator[Any]:
+            while True:
+                try:
+                    yield self._blocks.get(timeout=3.0)
+                except queue.Empty as exc:
+                    self._stream = None  # unplugged; the next call opens it afresh
+                    raise MicrophoneUnavailable("the microphone stopped sending sound") from exc
+
+        try:
+            return self.utterance(blocks(), max_wait_s)
+        finally:
+            self.level = 0.0
+
+    def utterance(self, blocks: Iterator[Any], max_wait_s: float = MAX_WAIT_S) -> Any:
+        """The first thing said in `blocks`, from just before it starts."""
+        import numpy as np
+
+        step = BLOCK_MS / 1000
+        # The start of a word is quieter than its middle. "Hey Mikey" without its
+        # "Hey" is "my teeth", so the moment before it got loud is kept too.
+        before: deque[Any] = deque(maxlen=int(PRE_ROLL_S / step))
+        said: list[Any] = []
+        run = voiced = silent = waited = 0.0
+        for chunk in blocks:
+            if not self.words.empty():
+                break  # the browser already has it
+            level = float(np.sqrt(np.mean(np.square(chunk))))
+            loud = self._loudness.loud(level, bool(said))
+            self.level = min(1.0, level / (self._loudness.threshold * 5))
+            if not said:
+                if self.called.is_set():
+                    break
+                before.append(chunk)
+                run = run + step if loud else 0.0
+                waited += step
+                if run >= START_S:
+                    said, voiced, silent = list(before), run, 0.0
+                elif waited >= max_wait_s:
+                    break
+                continue
+            said.append(chunk)
+            voiced += step if loud else 0.0
+            silent = 0.0 if loud else silent + step
+            if silent >= self._hang or len(said) * step >= MAX_UTTERANCE_S:
+                if voiced >= MIN_VOICED_S:
+                    return np.concatenate(said)
+                said, run = [], 0.0  # a knock or a click: keep waiting
+                before.clear()
+        return np.zeros((0, 1), dtype="float32")
+
+
+#: A sentence that stops on one of these is not finished, however long the pause.
+_UNFINISHED = re.compile(
+    r"(?:[,;:-]|\b(?:and|or|but|so|because|if|when|while|that|which|to|of|in|on|at|by|for|"
+    r"with|from|about|into|the|a|an|my|your|his|her|our|their|is|are|was|were))$",
+    re.IGNORECASE,
+)
 
 
 class Ears:
@@ -249,13 +367,41 @@ class Ears:
         self._mic = mic
         self._transcriber = transcriber
 
-    def listen(self, max_wait_s: float = MAX_WAIT_S) -> Heard:
+    def forget(self) -> None:
+        self._mic.forget()
+
+    def listen(
+        self, max_wait_s: float = MAX_WAIT_S, on_sound: Callable[[], None] = lambda: None
+    ) -> Heard:
+        """The next thing said. `on_sound` is called once there is something to work
+        out, which is the slow part."""
+        with contextlib.suppress(queue.Empty):
+            while True:
+                self._mic.words.get_nowait()  # about something already dealt with
+        heard = self._listen(max_wait_s, on_sound)
+        # "What's the weather in..." (thinks) "...London" is one question.
+        for _ in range(2):
+            if not _UNFINISHED.search(heard.text.strip()):
+                break
+            more = self._listen(2.0, on_sound)
+            if more.empty:
+                break
+            heard.text = f"{heard.text.strip()} {more.text.strip()}"
+            heard.seconds += more.seconds
+        return heard
+
+    def _listen(self, max_wait_s: float, on_sound: Callable[[], None]) -> Heard:
         audio = self._mic.record(max_wait_s)
         seconds = len(audio) / SAMPLE_RATE
+        if (len(audio) or not self._mic.words.empty()) and (words := self._mic.told()):
+            self._mic.forget()  # the same words, as sound
+            on_sound()
+            return Heard(text=words, seconds=seconds)
         if seconds < MIN_SPEECH_S:
             # Too short to be a sentence. Transcribing it produces confident
             # nonsense ("Thank you.", "you") that would then be sent as a turn.
             return Heard(text="", seconds=seconds)
+        on_sound()
         said = self._transcriber.transcribe(audio)
         return Heard(
             text=said.text,

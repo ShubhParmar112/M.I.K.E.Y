@@ -53,9 +53,9 @@ def test_the_ears_carry_the_detected_language_through() -> None:
     Hindi turn silently becomes an English one at the surface."""
     import numpy as np
 
-    from core.voice.listen import Ears, Transcript
+    from core.voice.listen import Ears, Microphone, Transcript
 
-    class _Mic:
+    class _Mic(Microphone):
         def record(self, max_wait_s: float = 20.0) -> object:
             return np.zeros((16_000, 1), dtype="float32")  # 1s, long enough to keep
 

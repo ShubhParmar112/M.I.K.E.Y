@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -42,32 +43,43 @@ def _windows() -> None:
         raise Unsupported("I can only do that on Windows")
 
 
-def _powershell(script: str, env: dict[str, str] | None = None) -> str:
+def _powershell(script: str, env: dict[str, str] | None = None, timeout: float = 30) -> str:
     done = subprocess.run(
         ["powershell", "-NoProfile", "-NonInteractive", "-Command",
          "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" + script],
-        capture_output=True, timeout=30, creationflags=_NO_WINDOW,
+        capture_output=True, timeout=timeout, creationflags=_NO_WINDOW,
         env={**os.environ, **(env or {})},
     )
     return done.stdout.decode("utf-8", "replace")
 
 
 def installed_apps() -> dict[str, str]:
-    """Everything in the Start menu, as {name: launch id}."""
+    """Everything in the Start menu, as {name: launch id}.
+
+    Windows takes seconds to answer, so an old list is used while a new one is fetched.
+    """
     global _apps
     if sys.platform != "win32":
         return {}
-    if time.monotonic() - _apps[0] > _APPS_FOR_S or not _apps[1]:
-        try:
-            found = json.loads(_powershell("Get-StartApps | ConvertTo-Json -Compress") or "[]")
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return {}
-        rows = found if isinstance(found, list) else [found]
-        _apps = (time.monotonic(), {r["Name"]: r["AppID"] for r in rows})
+    if not _apps[1]:
+        _read_apps()
+    elif time.monotonic() - _apps[0] > _APPS_FOR_S:
+        _apps = (time.monotonic(), _apps[1])
+        threading.Thread(target=_read_apps, daemon=True).start()
     return _apps[1]
 
 
-def find_app(wanted: str, apps: dict[str, str]) -> str | None:
+def _read_apps() -> None:
+    global _apps
+    try:
+        found = json.loads(_powershell("Get-StartApps | ConvertTo-Json -Compress") or "[]")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return
+    rows = found if isinstance(found, list) else [found]
+    _apps = (time.monotonic(), {r["Name"]: r["AppID"] for r in rows})
+
+
+def find_app(wanted: str, apps: dict[str, str], *, exact: bool = False) -> str | None:
     """The installed app somebody means by `wanted`, or None."""
     wanted = re.sub(r"^(?:the|my|an?)\s+", "", wanted.casefold().strip(" .!?"))
     wanted = _ALIASES.get(wanted, wanted)
@@ -82,6 +94,8 @@ def find_app(wanted: str, apps: dict[str, str]) -> str | None:
             continue
         if low == wanted:
             return name
+        if exact:
+            continue
         if words <= set(re.findall(r"[\w.+#]+", low)) or (
             len(squashed) > 3 and re.sub(r"\W", "", low).startswith(squashed)
         ):

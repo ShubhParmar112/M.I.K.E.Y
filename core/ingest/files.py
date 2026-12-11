@@ -21,12 +21,10 @@ CHUNK_CHARS = 1_500
 
 
 def extract_pdf_text(path: Path) -> str:
-    """Plain-text extraction, page by page. Scanned PDFs (no text layer) come
-    back empty — OCR is a later Gen 2 slice."""
-    import pymupdf
+    """Plain-text extraction, page by page. Scanned pages are recognised."""
+    from executor.documents import read_document
 
-    with pymupdf.open(path) as doc:
-        return "\n\n".join(page.get_text() for page in doc)
+    return read_document(path)
 
 
 def chunk_text(text: str, chunk_chars: int = CHUNK_CHARS) -> list[str]:
@@ -102,7 +100,7 @@ class FileIngestor:
                     skipped.append(f"{f.name} (pdf error: {exc})")
                     continue
                 if not text.strip():
-                    skipped.append(f"{f.name} (no text layer — scanned PDF? OCR comes later)")
+                    skipped.append(f"{f.name} (no text in it)")
                     continue
             else:
                 text = f.read_text(encoding="utf-8", errors="replace")

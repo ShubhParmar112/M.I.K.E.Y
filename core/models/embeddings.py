@@ -33,7 +33,8 @@ class OllamaEmbedder:
             with httpx.Client(timeout=60.0, transport=self._transport) as client:
                 resp = client.post(
                     f"{self._base_url}/api/embeddings",
-                    json={"model": self._model, "prompt": text},
+                    # Loading it again can take twenty seconds, in front of an answer.
+                    json={"model": self._model, "prompt": text, "keep_alive": "30m"},
                 )
         except httpx.TransportError as exc:
             raise ModelUnavailable("ollama-embed", "not running") from exc

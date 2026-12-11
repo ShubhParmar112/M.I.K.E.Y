@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
 
@@ -28,7 +29,7 @@ from core.events.schema import now
 from core.events.store import EventStore
 from core.proactive.agenda import Meeting, has_calendar, meetings
 from core.proactive.reminders import Reminders
-from core.reach import computer
+from core.reach import computer, files
 from core.reach.desktop import open_url
 from core.reflex import when
 
@@ -60,11 +61,31 @@ SITES = {
     "google calendar": "https://calendar.google.com", "wikipedia": "https://www.wikipedia.org",
     "netflix": "https://www.netflix.com", "chatgpt": "https://chatgpt.com",
     "linkedin": "https://www.linkedin.com", "reddit": "https://www.reddit.com",
+    "claude": "https://claude.ai", "gemini": "https://gemini.google.com",
+    "perplexity": "https://www.perplexity.ai", "google docs": "https://docs.google.com",
+    "google sheets": "https://sheets.google.com", "google slides": "https://slides.google.com",
+    "google meet": "https://meet.google.com", "google photos": "https://photos.google.com",
+    "google classroom": "https://classroom.google.com", "instagram": "https://www.instagram.com",
+    "facebook": "https://www.facebook.com", "twitter": "https://x.com", "x": "https://x.com",
+    "spotify": "https://open.spotify.com", "discord": "https://discord.com/app",
+    "telegram": "https://web.telegram.org", "notion": "https://www.notion.so",
+    "canva": "https://www.canva.com", "figma": "https://www.figma.com",
+    "stack overflow": "https://stackoverflow.com", "kaggle": "https://www.kaggle.com",
+    "leetcode": "https://leetcode.com", "hugging face": "https://huggingface.co",
+    "amazon": "https://www.amazon.in", "flipkart": "https://www.flipkart.com",
+    "prime video": "https://www.primevideo.com", "hotstar": "https://www.hotstar.com",
 }
+#: What tells "w3schools.com" from "notes.txt".
+_ADDRESS = re.compile(
+    r"(?:https?://)?(?:[a-z0-9-]+\.)+(?:com|org|net|in|io|ai|dev|app|edu|gov|co|uk|us|me|tv|info|xyz|so|gg)"
+    r"(?:/[^\s]*)?", re.I,
+)
 
 _LEAD = re.compile(
-    r"^(?:(?:hey|hi|ok|okay|hello|yo)[\s,]+)?(?:(?:mikey|jarvis)\b[\s,.!]*)?"
-    r"(?:(?:please|can you|could you|would you|will you|i want you to)\s+)*",
+    r"^(?:(?:hey|hi|ok|okay|hello|yo|alright|all right|right|now|so|well|and)\b[\s,.!]*)*"
+    r"(?:(?:mikey|jarvis)\b[\s,.!]*)?(?:(?:alright|now|so)\b[\s,]*)*"
+    r"(?:(?:please|can you|could you|would you|will you|i (?:want(?:ed)?|need|would like) you to|i'd like you to|let'?s|let us"
+    r"|go ahead and|just|quickly)\s+)*",
     re.I,
 )
 _TAIL = re.compile(r"[\s,]*(?:\b(?:please|mikey|jarvis|sir|for me|thanks|thank you)\b[\s.!?]*)*[\s.!?]*$", re.I)
@@ -82,7 +103,7 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
                    rf"|(?:how{_IS}|what{_IS}) (?:the|my) battery(?: level| doing)?|battery(?: level| status)?"
                    rf"|how much battery(?: is left| do i have)?"),
         ("mute", r"(?:un)?mute(?: (?:the )?(?:sound|volume|audio|computer|pc))?"),
-        ("volume", r"(?:(?:set|turn|put) )?(?:the )?volume (?:up |down )?(?:to |at )?(?P<level>\d{1,3})(?: ?%| percent)?"),
+        ("volume", r"(?:(?:sets?|turn|put) )?(?:the )?volume (?:up |down )?(?:to |at )?(?P<level>\d{1,3})(?: ?%| percent)?"),
         ("volume_up", r"(?:turn (?:the )?(?:volume|sound) up|turn up (?:the )?(?:volume|sound)|volume up|louder|turn it up)"),
         ("volume_down", r"(?:turn (?:the )?(?:volume|sound) down|turn down (?:the )?(?:volume|sound)|volume down|quieter|turn it down)"),
         ("play_pause", r"(?:play|pause|resume)(?: (?:the |my )?(?:music|song|track|video|playback))?|stop the (?:music|song|video)"),
@@ -108,7 +129,20 @@ _TIMER = re.compile(
     r"|(?:wake me(?: up)?)\b(?P<wake>.*)",
     re.I | re.S,
 )
-_OPEN = re.compile(r"(?:open|launch|start)(?: up)? (?P<what>.+)", re.I)
+_OPEN = re.compile(
+    r"(?P<verb>open|launch|start|run|access|visit|go to|take me to|bring up|pull up|show me|put)(?: up)?"
+    r" (?P<what>.+?)(?: up)?", re.I
+)
+_INTO = re.compile(r"(?:go|jump|get|move|head|dive|step) (?:in|into|inside|in to) (?P<what>.+)", re.I)
+_BROWSER = r"(?:(?:the|this|my|a) )?(?:(?:web )?browser|google chrome|chrome)"
+#: "open a new tab in this browser and ...", "open chrome and ..."
+_TAB = re.compile(
+    rf"(?:open|launch|start)(?: up)? (?:(?:(?:a|another|the) )?(?:new )?(?:tab|window)(?: (?:in|on) {_BROWSER})?|{_BROWSER})"
+    r"(?:,? (?:and|then|and then|to) (?P<then>.+))?", re.I,
+)
+_SEARCH = re.compile(r"(?:search(?: (?:the web|google|online))?(?: for)?|look up|google|find) (?P<q>.+)", re.I)
+_IN_BROWSER = re.compile(rf" (?:in|on) (?:(?:a|another) new tab(?: (?:in|on) {_BROWSER})?|{_BROWSER})$", re.I)
+_WEB = re.compile(r"(?:'s)? (?:web ?site|site|web ?page|account|inbox)$|^(?:the )?(?:web ?site|site) (?:of |for |called )?", re.I)
 
 
 class Reflex:
@@ -118,11 +152,13 @@ class Reflex:
         events: EventStore,
         *,
         apps: Callable[[], dict[str, str]] = computer.installed_apps,
+        find_file: Callable[[files.Wanted], Path | None] = files.find,
         clock: Callable[[], datetime] = now,
     ) -> None:
         self._config = config
         self._events = events
         self._apps = apps
+        self._find_file = find_file
         self._clock = clock
         self.reminders = Reminders(events, config.device_id)
 
@@ -145,17 +181,69 @@ class Reflex:
         if m := _TIMER.fullmatch(text):
             spoken = m["wake"] if m["wake"] is not None else f"{m['before']} {m['after']}"
             return Request("timer", {"text": spoken.strip(), "wake": m["wake"] is not None})
+        if (m := _TAB.fullmatch(text)) and (m["then"] or re.search(r"\b(?:tab|window|browser)\b", text, re.I)):
+            if not m["then"]:
+                return Request("open_site", {"name": "a new tab", "url": SITES["google"]})
+            if q := _SEARCH.fullmatch(m["then"]):
+                return self.hear(m["then"]) or Request("web_search", {"q": q["q"]})
+            then = _OPEN.fullmatch(m["then"])
+            return self.opening(then["what"], web=True) if then else None
+        if m := _INTO.fullmatch(text):
+            wanted = replace(files.understand(m["what"]), folder=True)
+            # "Let's go into detail" is not about a folder, unless one is called that here.
+            named = re.search(r"\b(?:folder|directory)\b", m["what"], re.I)
+            path = self._find_file(wanted) if named else files.near(wanted)
+            return Request("open_file", {"path": str(path)}) if path else None
         if m := _OPEN.fullmatch(text):
-            return self._opening(m["what"])
+            anywhere = m["verb"].lower() in ("open", "access", "bring up", "pull up")
+            return self._several(m["what"]) or self.opening(m["what"], anywhere=anywhere)
         return None
 
-    def _opening(self, what: str) -> Request | None:
-        site = re.sub(r"\.com$", "", what.lower().strip())
-        # An installed app wins over a website of the same name.
-        apps = self._apps()
-        if name := computer.find_app(what, apps):
+    def _several(self, what: str) -> Request | None:
+        """"gmail, github and spotify", when every one of them is known."""
+        names = [n for n in re.split(r",\s*(?:and\s+)?|\s+and\s+(?:open )?", what) if n]
+        if not 1 < len(names) < 7:
+            return None
+        each = [self.opening(n, anywhere=False) for n in names]
+        if None in each:
+            return None
+        return Request("open_all", {"each": [{"action": r.action, "args": r.args} for r in each if r]})
+
+    def opening(self, what: str, *, web: bool = False, anywhere: bool = True) -> Request | None:
+        """The app, website, folder or file called `what`. `web`: only a website.
+        `anywhere`: look through the files even if nothing says it is one."""
+        what = re.sub(r" dot (?=\w+$)", ".", what.strip(" .!?"), flags=re.I)
+        trimmed = _WEB.sub("", _IN_BROWSER.sub("", what)).strip()
+        web = web or trimmed != what
+        trimmed = re.sub(r"^(?:the|my)\s+", "", trimmed, flags=re.I)
+        site = re.sub(r"\.com$", "", trimmed.lower())
+        if not web:
+            wanted = files.understand(what)
+            folder = " ".join(wanted.words).title()
+            if folder in files.FOLDERS and not wanted.place:
+                return Request("open_file", {"path": str(Path.home() / folder)})
+            if wanted.plainly_a_file and not _ADDRESS.fullmatch(trimmed) and (
+                path := self._find_file(wanted)
+            ):
+                # "The latest download" does not name a program, so it does not start one.
+                return Request("open_file", {"path": str(path), "run": not wanted.newest})
+            # WhatsApp the app wins over WhatsApp the website, but "github" is not
+            # GitHub Desktop and "google" is not Chrome.
+            apps = self._apps()
+            if name := computer.find_app(what, apps, exact=True):
+                return Request("open_app", {"name": name, "id": apps[name]})
+        if site in SITES:
+            return Request("open_site", {"name": site, "url": SITES[site]})
+        if _ADDRESS.fullmatch(trimmed):
+            url = trimmed if "://" in trimmed else f"https://{trimmed.lower()}"
+            return Request("open_site", {"name": trimmed, "url": url})
+        if web:
+            return Request("web_search", {"q": trimmed}) if trimmed else None
+        if name := computer.find_app(re.sub(r" app(?:lication)?$", "", what, flags=re.I), apps):
             return Request("open_app", {"name": name, "id": apps[name]})
-        return Request("open_site", {"name": site, "url": SITES[site]}) if site in SITES else None
+        if anywhere and (path := self._find_file(wanted)):
+            return Request("open_file", {"path": str(path)})
+        return None
 
     # --- doing it ------------------------------------------------------------
 
@@ -235,6 +323,17 @@ class Reflex:
         computer.launch(id)
         return Reply(f"Opening {name}, sir.")
 
+    def _open_all(self, each: list[dict[str, Any]]) -> Reply:
+        replies = [self.do(Request(**r)) for r in each]
+        opened = [r.text.removeprefix("Opening ").removesuffix(", sir.") for r in replies if r.ok]
+        failed = [r.text for r in replies if not r.ok]
+        said = [f"Opening {' and '.join(opened)}, sir."] if opened else []
+        return Reply(" ".join(said + failed), ok=not failed, private=any(r.private for r in replies))
+
+    def _open_file(self, path: str, run: bool = True) -> Reply:
+        opened = files.open_file(Path(path), run=run)
+        return Reply(f"{opened.output}, sir.", ok=opened.ok)
+
     def _open_site(self, name: str, url: str) -> Reply:
         opened = open_url(url)
         return Reply(f"Opening {name}, sir." if opened.ok else opened.output, ok=opened.ok)
@@ -246,7 +345,7 @@ class Reflex:
 
     def _web_search(self, q: str) -> Reply:
         return self._open_site(
-            f"a search for {q}", f"https://duckduckgo.com/?q={quote_plus(q)}"
+            f"a search for {q}", f"https://www.google.com/search?q={quote_plus(q)}"
         )
 
     # --- reminders -----------------------------------------------------------

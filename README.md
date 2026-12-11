@@ -28,7 +28,7 @@ This repository contains a working **Gen 1–3 core** — append-only event log,
 
 ```powershell
 uv sync                      # install
-uv run pytest                # verify (522 passing)
+uv run pytest                # verify (794 passing)
 
 # the only prerequisite: a local model. No account, no key, no network.
 #   1. install Ollama      https://ollama.com/download
@@ -59,6 +59,32 @@ it does not need. `qwen3:8b` reasons visibly better and still fits in 16 GB. Pul
 whichever you like — with `MIKEY_OLLAMA_MODEL` unset, M.I.K.E.Y picks the best
 one you have installed at startup.
 
+### A much better brain, still without an API key
+
+If [Claude Code](https://claude.com/claude-code) is installed and logged in on this
+computer, M.I.K.E.Y can think with it:
+
+```powershell
+uv run mikey brain claude      # then open a new terminal
+uv run mikey brain local       # back to the model on this computer
+```
+
+It uses the login you already have, so there is no key and no extra bill, but it counts
+against your Claude plan's limits. Answers take three to five seconds instead of up to a
+minute, and it can search the web.
+
+- **What you ask leaves this computer**, for Anthropic. That is why it is off until you
+  turn it on.
+- **A private message stays out of ordinary ones.** With a cloud brain, earlier private
+  messages are left out of everyday turns, so they no longer switch the conversation to the
+  small local model and the Windows voice. Asking about one does, for that answer only.
+- **Private turns still don't.** Anything marked Tier-0 (your calendar, health, money)
+  is answered by the local model, as is everything else when Claude can't be reached or
+  your limit runs out.
+- **Claude gets no control of its own.** Its file and shell tools are switched off. It
+  asks for M.I.K.E.Y's, which go through the same policy and approval cards. Answers that
+  used the web are marked untrusted.
+
 ### Borrowing a cloud model anyway (optional)
 
 Cloud providers are still wired up; they are simply off. Turning them on is two
@@ -79,7 +105,7 @@ retired model is now a fallback, not a dead turn.
 
 After `uv sync`, run any command as `uv run mikey <command>` (or `mikey <command>` with the venv active). Run `mikey doctor` anytime to see your effective setup.
 
-Data lives in `~/.mikey/` (event log, audit chain, traces); the agent's sandbox is `~/.mikey/workspace/`. Reads are auto-allowed; writes and commands require approval (`y` once / `s` for the session); unknown tools are denied. Web content is taint-marked and can never authorize actions — and the mark follows it: once a reply draws on untrusted content, the rest of that conversation asks before acting (`/new` starts clean).
+Data lives in `~/.mikey/` (event log, audit chain, traces); its own working folder is `~/.mikey/workspace/`. Your files, apps and websites never ask (see [what asks](#what-asks-and-what-does-not)); commands and anything that cannot be taken back need approval (`y` once / `s` for the session); unknown tools are denied. Web content is marked as someone else's words, and the mark lasts for the conversation (`/new` starts clean).
 
 M.I.K.E.Y also reaches its memory *during* a conversation: `memory_recall` searches long-term memory on demand (not just the handful pre-loaded each turn) and `memory_remember` persists a durable fact when you ask it to — so "remember my dog is named Pixel" now sticks, and "what's my dog's name?" later retrieves it with provenance. Recalling an untrusted memory taints the turn just like ingested files do.
 
@@ -141,6 +167,7 @@ Remembered facts are kept clean: a near-duplicate is skipped, a correction can `
 | `mikey devices` / `mikey revoke <name>` | Which devices have access; cut one off, effective on its next request. |
 | `mikey voices [--lang xx] [--try <id>]` | Which voices it could speak with; `--try` plays a sample so you can choose by ear. |
 | `mikey jarvis` | A spoken briefing on your day, then it listens for "hey mikey". |
+| `mikey brain claude\|local` | Who does the thinking: your Claude login, or the model on this computer. |
 | `mikey autostart on\|off` | Start `mikey jarvis` by itself when you log in to Windows. |
 | `mikey mcp add\|list\|tools\|allow\|disable <...>` | Plugins (MCP servers) — see **Plugins** below. |
 
@@ -299,10 +326,44 @@ the page is closed. A reply cut off that way is stopped and says so.
 
 ## Reach: real projects, not just the sandbox
 
-Everything else runs inside one workspace directory with an allowlist of binaries.
-That is why M.I.K.E.Y has been safe to leave running, and also why it couldn't do
-the things you actually want — your repositories aren't in the sandbox, and
-neither is your editor. Reach opens specific doors:
+### What asks and what does not
+
+M.I.K.E.Y can create, read, change and list files anywhere in your folders, open apps,
+sites and files, type into any window, and read what a window shows, sites you are signed
+in to included. None of that asks first.
+
+| Never asks | Always asks |
+|---|---|
+| reading, creating and changing files (`.docx` and `.pptx` too), reading a web page | running a command |
+| opening apps, sites and files | `git commit` and `git push` |
+| typing into an app or a website, reading the screen | pressing Enter to send or submit |
+| looking at a repository | forgetting a memory, a plugin's new action |
+
+**Files it can read**: PDF, Word, Excel, PowerPoint, EPUB, Jupyter notebooks, plain text and
+code, and the words in scans and pictures. Scans are recognised by Windows on this computer,
+in the languages Windows is set up for, up to 60 pages. A long file is read in parts, so "summarise
+that report" covers all of it. Old `.doc`, `.xls` and `.ppt` files have to be opened first;
+it can then read the screen. A PDF locked with a password stays closed.
+
+**Presentations**: "make a ppt on black holes" writes a `.pptx` to your Desktop, with a title
+slide, points, steps and side-by-side comparisons, all editable in PowerPoint. No pictures,
+charts or speaker notes yet, and it cannot change somebody else's deck without losing its design.
+
+What keeps that safe is built into the tools:
+
+- **Some places are closed**: keys and password files, hidden folders such as `.ssh`,
+  Windows, installed programs, app data, M.I.K.E.Y's own code, and network drives.
+- **A changed file's old version is kept** in `~/.mikey/workspace/replaced/`.
+- **Typing is a paste into the window that was meant**, or nowhere. Your clipboard is put
+  back. In a terminal it stays on one line, so nothing runs. Word, Excel, PowerPoint and
+  Notepad get a new, empty page unless you ask for the open one.
+- **After reading something from outside**, a web address long enough to carry your text
+  away asks first, and so does remembering a "fact".
+- **Whatever it reads goes to the model that is answering.** With `MIKEY_PROVIDER=claude`
+  that is the cloud; with Ollama it stays here.
+
+Commands run inside the workspace with an allowlist of binaries. For your code there are
+doors that you open:
 
 ```powershell
 uv run mikey project add "C:\path\to\your\repo"   # you open a door; there is no tool for this
@@ -312,7 +373,7 @@ uv run mikey project remove "C:\path\to\your\repo"
 
 Then `git` works on that repository (status, log, diff, branches, unpushed —
 immediately; commit and push — through an approval card), `open` puts a file in
-your editor or a URL in your browser, and `github` reads a repo's pull requests
+your editor (or opens an app, a website or one of your own files, see below), and `github` reads a repo's pull requests
 and issues.
 
 The boundary is `core/reach/projects.py`, and it is the point of the package:
@@ -342,7 +403,12 @@ key, in well under a second, whether typed, spoken or sent from your phone:
 
 | Say | What happens |
 |---|---|
-| "open chrome", "open youtube" | starts an installed app, or a well-known site |
+| "open excel", "open whatsapp" | starts any installed app |
+| "open gmail", "open my linkedin", "open w3schools.com", "open gmail and github" | opens it in your own browser, where you are already signed in |
+| "open a new tab and search for cricket score" | searches Google in a new tab |
+| "open my downloads", "open my resume", "open the last file I downloaded" | opens a folder or file of yours, found by name |
+| "go into semester 7", "go into the notes folder" | goes deeper from the folder on the screen, in the same window. "7" finds "VII", and a small spelling mistake in the name is fine |
+| "run the zoom installer from my downloads" | starts a program you downloaded |
 | "volume to 30", "mute", "pause", "next song", "lock my pc" | does that |
 | "play lo-fi on youtube", "google best pizza in pune" | opens the search in your browser |
 | "system status", "how's the battery", "what's the time" | reads it off this computer |
@@ -352,13 +418,37 @@ key, in well under a second, whether typed, spoken or sent from your phone:
 | "weather in Mumbai", "will it rain tomorrow" | asks Open-Meteo, which needs no key |
 | "good morning", "brief me" | the time, the weather, today's calendar and reminders |
 
-`uv run mikey jarvis` opens with the briefing and then listens for "hey mikey".
+`uv run mikey jarvis` opens with the briefing and then listens for "hey mikey". It also
+opens a voice screen in your browser (`--no-screen` to skip it). The arc reactor
+in the middle shows what it is doing, and the bars around it draw the sound of the last ten seconds: the room while
+it listens, its own voice while it speaks. Further out are the time, your battery and how
+loud it is. To the sides are your next reminders and meetings,
+the steps and sources behind the answer, and anything waiting for your approval. Press
+Space there to wake it without its name, or to stop it talking.
 `uv run mikey autostart on` does that at every login. The microphone is then on for
-as long as you are logged in, though nothing it hears leaves this computer.
+as long as you are logged in.
+
+**Who hears you.** "Hey Mikey" is always listened for on this computer. Once it is awake,
+and until it goes back to sleep, the voice screen listens through Chrome's own speech
+recognition, so **that sound goes to Google** (Microsoft, in Edge). It needs no key, it
+catches far more than the small model here, and your words appear as you say them. Chrome
+asks for the microphone the first time. Without the voice screen, or if Chrome is refused or
+offline, this computer does the hearing as before, and the screen says so. "Keep it here"
+next to Hearing on that screen turns Chrome's hearing off for good.
+
+You can also talk over it: say "Mikey, stop" while it is speaking. This needs Chrome's hearing.
 
 - **Only your own words set these off.** They are not tools, so no model, plugin,
   web page or email can trigger one. Each still goes through the policy engine and
   into the audit trail. Nothing that deletes or shuts down is on the list.
+- **Opening never asks first**, when you say it and also when the model does it for you.
+  There are two limits. A model cannot start a program from a file, only show you where
+  it is; that takes your own words. And scripts (`.bat`, `.ps1`, `.py`) open in your editor
+  instead of running.
+- **Your passwords are never involved.** A site opens in your default browser with your
+  default profile, so it knows you. M.I.K.E.Y opens the page and cannot see or use it.
+- **Files are looked for** in Downloads, Desktop, Documents, Pictures, Videos, Music and
+  OneDrive, for at most three seconds. If several fit, you get the newest.
 - **Reminders need M.I.K.E.Y running.** They survive a restart, and one that came due
   while it was off is said late, with the time it was for. They appear as a Windows
   notification, on the web page, and aloud when voice is on.
@@ -367,6 +457,12 @@ as long as you are logged in, though nothing it hears leaves this computer.
 - **The weather sends the place name to Open-Meteo**, and nothing else. Set
   `MIKEY_PLACE` to your city to have it in the briefing.
 - **The phrasing is fixed and in English.** Anything else goes to the model as before.
+
+The voice loop borrows ideas, not code, from
+[adewaskar/jarvis](https://github.com/adewaskar/jarvis) (Claude Code as the brain,
+measuring the room's noise, waiting out a pause, hearing through Chrome, the radar sweep and the sparks around the reactor) and
+[OpenJarvis](https://github.com/open-jarvis/OpenJarvis) (telling the transcriber which
+words to expect).
 
 ## Speaking first
 
@@ -440,8 +536,10 @@ uv sync --extra voice          # speech model + audio bindings (optional)
 uv run mikey voice             # speak; it speaks back
 ```
 
-Speech recognition runs locally (faster-whisper on the CPU): **what you say never
-leaves the machine.** The default voice is Windows' own — offline, private, and
+Speech recognition runs locally (faster-whisper on the CPU), so what you say does not
+leave the machine as sound, **unless the voice screen is open and Chrome is doing the
+hearing** (see "Who hears you" above). The words go wherever the thinking is done: nowhere by
+default, or to Anthropic after `mikey brain claude`. The default voice is Windows' own — offline, private, and
 frankly robotic. `--synth edge` swaps in Microsoft's neural voices, which sound
 human but send the text of each spoken reply over the network; a **Tier-0 (private)
 turn is never given to a cloud voice** and falls back to the local one, the same
@@ -455,8 +553,8 @@ is for thinking.
 ### "Hey Mikey" — leaving it running
 
 `mikey voice` is already hands-free: it listens continuously on a local
-energy-based VAD, stops recording when you stop talking rather than on a
-keypress, and can be interrupted mid-sentence by talking over it. What it did
+energy-based VAD and stops recording when you stop talking rather than on a
+keypress. What it did
 *not* have was a reason not to answer, so every sentence in earshot became a
 turn — fine for a session you deliberately started, useless for something you
 leave on.
@@ -481,9 +579,13 @@ Four decisions worth knowing:
   as the transcriber's worst guess at it, and Whisper hears "Mikey" as Mickey,
   Micky, Mika, Miki and plain Mike often enough that matching one spelling would
   mean being ignored at random — which is indistinguishable from not being heard.
+- **The transcriber is told which name to expect.** In an Indian accent "Hey Mikey"
+  came back as "my teeth" and "in my key". Over 32 test clips in four voices the name
+  was heard 22 times before this and 32 times after. The price: "my key" can now wake
+  it too.
 - **The name must start the sentence**, so telling someone else in the room *"I
   was asking Mikey about it"* doesn't summon it.
-- **"Goodbye" sleeps rather than quits** when there's a name to call it back
+- **"Goodbye", "bye bye" and "sleep" put it to sleep rather than quit** when there's a name to call it back
   with. Ctrl-C still ends the session. Said while asleep it does nothing at all —
   an always-on microphone that shuts down because somebody said goodbye on the
   phone is a bad one.
@@ -629,8 +731,9 @@ Three behaviours are worth knowing, because they're deliberate:
 - **Silence isn't a question.** Handed a cough or a door, a transcriber returns
   confident text ("Thank you." is the classic). Anything that isn't clearly speech
   is dropped and shown as dropped, rather than spent as a turn.
-- **You can talk over it.** Say "stop" while it's speaking and it stops mid-word;
-  "goodbye" ends the session.
+- **Any key cuts it off.** Press one in its terminal, or Space on the voice screen, while
+  it's speaking and it stops mid-word. Talking over it does not work: without echo cancellation it would keep
+  interrupting itself.
 
 What it says is not what it wrote: code blocks, tables and URLs are described
 rather than read out, arithmetic is verbalised ("180 × 190 / 200" → "180 times 190
@@ -644,7 +747,6 @@ actually do and shows you that:
 
 | Action | What the card shows |
 |---|---|
-| `fs_write` over an existing file | the unified diff — the lines that disappear, not just "a write happens" |
 | `git clean`, `git rm` | the real `--dry-run`, so you see the file list before anything is deleted |
 | `git reset --hard`, `git checkout --` | the uncommitted work that would be discarded |
 | `memory_forget` | the text of the memory being deleted, with its source and date |
@@ -757,7 +859,7 @@ Useful env knobs: `MIKEY_LOCAL_BRAINS` (brains to run locally), `MIKEY_OLLAMA_MO
 | Context assembly (history + provenance-annotated memory, traced) | ✅ `core/context/` |
 | Model gateway (Groq / Cerebras / Gemini / Anthropic / Ollama / fake · failover chain · tier + capability routing) | ✅ `core/models/` |
 | Policy engine + hash-chained audit + taint rule | ✅ `core/policy/` |
-| Executor sandbox (separate process, path confinement, command allowlist) | ✅ `executor/` |
+| Executor (separate process, closed folders, old versions kept, command allowlist) | ✅ `executor/` |
 | Turn loop + brain fleet (router · conversation · reasoning · operator · memory · critic · planner) | ✅ `core/orchestrator/` |
 | Durable missions (multi-step, policy-gated, resume after reboot) | ✅ `core/missions/` |
 | Simulate-first previews for destructive actions (diff / dry-run / memory text) | ✅ `core/policy/preview.py` |
@@ -765,7 +867,7 @@ Useful env knobs: `MIKEY_LOCAL_BRAINS` (brains to run locally), `MIKEY_OLLAMA_MO
 | Memory: hybrid FTS + vector retrieval, ingestion, verified forgetting, taint | ✅ `core/memory/`, `core/ingest/` |
 | Session gateway API (SSE streaming, approvals, traces) | ✅ `core/gateway/` |
 | CLI with approval cards, trace viewer, doctor, planner | ✅ `apps/cli/` |
-| Voice: on-device speech in and out, T0 never given to a cloud voice | ✅ `core/voice/` |
+| Voice: on-device speech in and out, or Chrome's hearing on the voice screen, T0 never given to a cloud voice | ✅ `core/voice/` |
 | Speaking first: nudges as events, restraint as pure logic, log-only brief | ✅ `core/proactive/` |
 | Reach beyond the sandbox: registered projects, git, GitHub (read-only), editor/browser | ✅ `core/reach/` |
 | Gateway access: bearer token on every route, bind control, refusals logged (E0) | ✅ `core/gateway/auth.py` |

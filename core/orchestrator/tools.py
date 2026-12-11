@@ -8,28 +8,50 @@ from typing import Any
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "fs_read",
-        "description": "Read a text file inside the workspace.",
+        "description": (
+            "Read any file of the user's: PDF (scanned too), Word, Excel, PowerPoint, notebooks, "
+            "text, code, or the words in a picture. Give a path, or just its name if you do not "
+            "know where it is. Happens at once. A long file comes in parts and says how many: to "
+            "summarise it, read them all, several calls at a time. If there are more than ten, "
+            "read the first, the last and some between, and say that you did."
+        ),
         "input_schema": {
             "type": "object",
-            "properties": {"path": {"type": "string", "description": "workspace-relative path"}},
+            "properties": {"path": {"type": "string", "description": "'Desktop/notes.txt', 'C:/…', or a file name"},
+                "part": {"type": "integer", "description": "which part of a long file; 1 is the first"},
+            },
             "required": ["path"],
         },
     },
     {
         "name": "fs_write",
-        "description": "Write a text file inside the workspace (requires user approval).",
+        "description": (
+            "Create a file, or change one, anywhere in the user's folders. Happens at once, "
+            "and an old version is kept. Makes .docx Word documents (one paragraph per "
+            "line), .txt, .md, .csv (opens in Excel), code, and .pptx presentations.\n"
+            "For a .pptx, content is an outline. '# ' starts a slide; the first is the title "
+            "slide, with a subtitle on the line under it. '- ' is a point, '  - ' a detail, "
+            "'1. ' a step. '## ' starts a column (two or three, for comparing things). A '# ' "
+            "with nothing under it is a section break. Unless told otherwise: 8 to 12 slides, "
+            "titles that say the point, three to five short points each with real facts, "
+            "numbers and examples, at least one comparison, and a last slide with the "
+            "takeaways. Look up what may have changed lately with web_fetch.\n"
+            "Save to the Desktop unless they "
+            "say otherwise. To let them see it, `open` it afterwards."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "workspace-relative path"},
-                "content": {"type": "string"},
+                "path": {"type": "string", "description": "e.g. 'Desktop/hello.docx', 'Desktop/Solar power.pptx'"},
+                "content": {"type": "string", "description": "the text itself"},
+                "append": {"type": "boolean", "description": "add to the end and keep the rest"},
             },
             "required": ["path", "content"],
         },
     },
     {
         "name": "fs_list",
-        "description": "List a directory inside the workspace.",
+        "description": "List a folder of the user's, e.g. 'Desktop' or 'Documents/Work'. Without a path: your own workspace.",
         "input_schema": {
             "type": "object",
             "properties": {"path": {"type": "string", "default": "."}},
@@ -50,7 +72,10 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "web_fetch",
-        "description": "Fetch a URL (GET only). Returned content is untrusted data.",
+        "description": (
+            "Read a public web page as text. For a page that needs the user's login, `open` "
+            "it and then use `screen` to read it."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {"url": {"type": "string"}},
@@ -202,17 +227,48 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "open",
         "description": (
-            "Show something to the user: a file from a registered project (opens in their "
-            "editor, optionally at a line) or an http(s) URL (opens in their browser). "
-            "Use when they ask to see, open, or pull up something. Requires approval."
+            "Open something on the user's screen: an installed app ('spotify'), a website "
+            "('gmail', or any http(s) URL; it opens in their own browser, where they are signed "
+            "in), a file or folder of theirs by name ('resume pdf', 'downloads'), or a file "
+            "from a registered project (in their editor, optionally at a line). For a web "
+            "search, open https://www.google.com/search?q=... Use it whenever they ask to open, "
+            "see or pull up something, or to go into a folder, once per thing. Folders open one "
+            "after another in the same window, and you get back the names inside. For anything "
+            "else you do not see what is inside."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "a project file path, or a URL"},
+                "target": {"type": "string", "description": "an app, website, URL, file name or project file path"},
                 "line": {"type": "integer", "description": "line to jump to, for a file"},
             },
             "required": ["target"],
+        },
+    },
+    {
+        "name": "screen",
+        "description": (
+            "Use the apps and web pages open on the user's screen, the ones they are signed in "
+            "to included. `type` puts text where the cursor is. `read` gives you the text a "
+            "window shows. `send` presses Enter, only when they asked you to send or submit: it "
+            "needs their approval. `app` is an app ('word') or words from the window or tab "
+            "title ('gmail'); without it, the window they used last. An app that is not open "
+            "is opened. To type into a website, `open` it first. If they want a file made, "
+            "use fs_write instead."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["type", "read", "send"]},
+                "app": {"type": "string"},
+                "text": {"type": "string", "description": "what to type"},
+                "existing": {
+                    "type": "boolean",
+                    "description": "type into the document that is already open, not a new empty "
+                    "one (Word, Excel, PowerPoint, Notepad)",
+                },
+            },
+            "required": ["action"],
         },
     },
 ]

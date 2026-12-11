@@ -9,17 +9,19 @@ which stopped working the moment a phone needed to reach it. See
 
 from __future__ import annotations
 
+import asyncio
 import subprocess
 import threading
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from core.config import CONFIG, Config, available_cloud_providers
 from core.gateway.auth import (
@@ -56,7 +58,7 @@ from core.proactive.nudge import NudgeStore
 from core.proactive.watch import Sentinel
 from core.reach.projects import ProjectRegistry
 from core.storage.db import Database
-from core.reach.computer import notify
+from core.reach.computer import installed_apps, notify
 from core.reflex.reflex import Reflex
 from core.trace.store import TraceStore
 
@@ -85,6 +87,10 @@ def _make_adapter(config: Config, provider: str | None = None) -> ModelAdapter:
         from core.models.anthropic_adapter import AnthropicAdapter
 
         return AnthropicAdapter(config.anthropic_model)
+    if provider == "claude":
+        from core.models.claude_adapter import ClaudeAdapter
+
+        return ClaudeAdapter(config.claude_model)
     if provider == "groq":
         from core.models.groq_adapter import GroqAdapter
 
@@ -232,6 +238,30 @@ class TurnRequest(BaseModel):
     spoken_language: str = ""
 
 
+class VoiceState(BaseModel):
+    """What the voice session is doing, for a screen to show. `heard` starts a new
+    exchange; the rest adds to the one in progress."""
+
+    state: str = Field(pattern="^(off|asleep|listening|hearing|thinking|speaking)$")
+    heard: str | None = Field(default=None, max_length=2000)
+    said: str | None = Field(default=None, max_length=4000)
+    tool: str | None = Field(default=None, max_length=200)  # a step that is starting
+    ok: bool | None = None  # how the last step went
+    answer: dict[str, Any] | None = None  # what to know before believing it
+
+
+class VoiceLevel(BaseModel):
+    level: float = Field(ge=0, le=1)
+
+
+class VoiceWords(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class VoicePress(BaseModel):
+    what: str = Field(pattern="^(talk|stop)$")
+
+
 class ApprovalDecision(BaseModel):
     approved: bool
     scope: str = "once"  # "once" | "session"
@@ -283,7 +313,7 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
     )
     policy = PolicyEngine(db, mcp=mcp)
     approvals = ApprovalRegistry()
-    executor = ExecutorClient(config.workspace)
+    executor = ExecutorClient(config.workspace, home=Path.home())
     # A caller-supplied adapter (tests) runs solo; the real server gets the
     # cloud→local hybrid + any per-brain S2 routes so a rate limit or dropped
     # connection isn't fatal and localized brains are served locally.
@@ -635,6 +665,79 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
             ],
         }
 
+    voice_now: dict[str, Any] = {"state": "off", "level": 0.0, "at": 0.0}
+    voice_turns: deque[dict[str, Any]] = deque(maxlen=8)
+    voice_screen: dict[str, Any] = {"seen": 0.0, "press": None, "pressed": 0.0, "ears": "off"}
+    voice_words: deque[str] = deque(maxlen=20)
+
+    def voice_off() -> bool:
+        # The session reports once a second or more, so this long without is gone.
+        return bool(voice_now["state"] == "off" or time.monotonic() - voice_now["at"] > 15)
+
+    @app.post("/v1/voice")
+    async def set_voice(body: VoiceState) -> dict[str, bool]:
+        if voice_off():
+            voice_turns.clear()
+        answering = voice_now["state"] in ("thinking", "speaking")
+        if body.heard or (body.said and not (answering and voice_turns)):
+            voice_turns.append({"heard": body.heard or "", "said": "", "steps": [], "answer": None})
+        if voice_turns:
+            turn = voice_turns[-1]
+            if body.said:
+                turn["said"] = body.said
+            if body.tool:
+                turn["steps"].append({"tool": body.tool, "ok": None})
+            if body.ok is not None and turn["steps"]:
+                turn["steps"][-1]["ok"] = body.ok
+            if body.answer:
+                turn["answer"] = body.answer
+        voice_now.update(state=body.state, at=time.monotonic())
+        return {"ok": True}
+
+    @app.post("/v1/voice/level")
+    async def voice_level(body: VoiceLevel) -> dict[str, Any]:
+        """How loud it is, several times a second while a screen is open. The reply
+        carries back what was pressed there."""
+        at = time.monotonic()
+        voice_now.update(level=body.level, at=at)
+        press = voice_screen["press"] if at - voice_screen["pressed"] < 5 else None
+        voice_screen["press"] = None
+        watched = at - voice_screen["seen"] < 5
+        words = list(voice_words)
+        voice_words.clear()
+        return {"watched": watched, "press": press, "words": words,
+                "ears": voice_screen["ears"] if watched else "off"}
+
+    @app.post("/v1/voice/words")
+    async def set_voice_words(body: VoiceWords) -> dict[str, bool]:
+        """Something the browser heard. It is treated like anything else said in the
+        room, so it can ask for things and never approve them."""
+        if voice_off():
+            return {"ok": False}
+        voice_words.append(body.text)
+        return {"ok": True}
+
+    @app.post("/v1/voice/press")
+    async def voice_press(body: VoicePress) -> dict[str, bool]:
+        voice_screen.update(press=body.what, pressed=time.monotonic())
+        return {"ok": not voice_off()}
+
+    @app.get("/v1/voice")
+    async def get_voice(
+        ears: Literal["off", "on", "busy"] = "off", since: str = ""
+    ) -> dict[str, Any]:
+        """`since`: the state the screen already has, to be told when it changes. A page in
+        a background tab cannot keep time itself, so it waits here instead."""
+        voice_screen.update(seen=time.monotonic(), ears=ears)
+        for _ in range(20 if since else 0):
+            if since != ("off" if voice_off() else voice_now["state"]):
+                break
+            await asyncio.sleep(0.05)
+        if voice_off():
+            return {"state": "off", "level": 0.0, "turns": []}
+        return {"state": voice_now["state"], "level": voice_now["level"],
+                "turns": list(voice_turns)}
+
     @app.get("/v1/nudges")
     async def list_nudges() -> dict[str, Any]:
         """What M.I.K.E.Y would say unprompted, and why it hasn't yet.
@@ -666,9 +769,10 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
 
     @app.get("/v1/brief")
     async def get_brief(hours: int = 24) -> dict[str, Any]:
-        from datetime import timedelta
+        from datetime import datetime, timedelta
 
         from core.events.schema import now as _now
+        from core.proactive.agenda import meetings
         from core.proactive.brief import compose
 
         sentinel.tick()  # look before briefing, so it reflects this moment
@@ -686,12 +790,18 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
             "lines": brief.lines(),
             "spoken": brief.spoken(),
             "nudges": [{"id": n.id, "kind": n.kind, "urgency": n.urgency} for n in brief.nudges],
+            # What is coming in the next day, soonest first.
+            "next": sorted(
+                [{"at": r.due.isoformat(), "text": r.text or "Timer", "all_day": False}
+                 for r in reflex.reminders.pending() if r.due < at + timedelta(hours=24)]
+                + [{"at": m.start.isoformat(), "text": m.title, "all_day": m.all_day}
+                   for m in meetings(events, at, at + timedelta(hours=24))],
+                key=lambda n: datetime.fromisoformat(str(n["at"])),
+            )[:5],
         }
 
     @app.on_event("startup")
     async def start_sentinel() -> None:
-        import asyncio
-
         async def watch_loop() -> None:
             # Looking is cheap (a few indexed reads) and costs no model call, so the
             # interval is set by how stale a warning may be, not by expense.
@@ -713,6 +823,8 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
                     pass
                 await asyncio.sleep(1)
 
+        # Ready before anybody asks to open something.
+        threading.Thread(target=installed_apps, daemon=True).start()
         app.state.loops = [asyncio.create_task(reminder_loop())]
         if config.proactive:
             app.state.loops.append(asyncio.create_task(watch_loop()))
