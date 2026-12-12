@@ -7,6 +7,8 @@ do, and the rule that a spoken word never approves an action.
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from core.events.schema import Tier
@@ -965,3 +967,29 @@ def test_names_the_recogniser_does_not_know_are_put_right() -> None:
     for said in ("sleep tips for exams", "where is my key", "my key is lost"):
         heard = _awake(said)
         assert (heard.decision, heard.text) == (Decision.SPEAK_TO_MIKEY, said)
+
+
+def test_a_keyboard_card_answered_on_the_phone_stops_waiting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`mikey chat` used to block on input() after the phone had answered."""
+    from apps.cli import main as cli
+
+    sent: list[Any] = []
+    seen: dict[str, Any] = {}
+
+    def fake_await(options: str, timeout_s: float, answered: Any) -> str:
+        seen["timeout"] = timeout_s
+        cli.time.sleep(0.6)  # past the poll's rate limit
+        seen["answered"] = answered()
+        return ""
+
+    monkeypatch.setattr(cli, "send_approval", lambda *a: sent.append(a))
+    monkeypatch.setattr(cli, "_await_key", fake_await)
+    monkeypatch.setattr(cli._surface, "settled_elsewhere", lambda approval_id: True)
+    cli._handle_approval(
+        object(),  # type: ignore[arg-type]
+        {"approval_id": "a1", "tool": "fs_write", "args": {}, "reason": "r"},
+    )
+    assert seen == {"timeout": float("inf"), "answered": True}  # waits forever, but polls
+    assert sent == [], "an answer from another screen must not be sent again"

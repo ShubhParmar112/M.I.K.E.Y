@@ -360,6 +360,8 @@ async def test_an_approval_pauses_the_turn_until_it_is_answered(
     monkeypatch.setattr(tui, "stream_turn", fake_stream)
     monkeypatch.setattr(tui, "send_approval", fake_send)
     monkeypatch.setattr(tui, "get", lambda path, **kw: {})
+    # A real gateway on this machine must not close the card under the test.
+    monkeypatch.setattr(tui._surface, "settled_elsewhere", lambda approval_id: False)
 
     app = tui.MikeyHud(session="s1", primary="groq", refresh_s=3600)
     async with app.run_test() as pilot:
@@ -407,3 +409,43 @@ async def test_y_approves_once_and_s_approves_for_the_session() -> None:
             await pilot.press(key)
             await pilot.pause()
         assert decided == [expected], key
+
+
+@pytest.mark.asyncio
+async def test_a_card_answered_on_the_phone_closes_on_the_hud(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import apps.tui.app as tui
+    from textual.app import App, ComposeResult
+    from textual.widgets import Label
+
+    monkeypatch.setattr(tui._surface, "settled_elsewhere", lambda approval_id: approval_id == "a")
+    decided: list[Any] = []
+
+    class Harness(App[None]):
+        def compose(self) -> ComposeResult:
+            yield Label("harness")
+
+        def on_mount(self) -> None:
+            self.push_screen(
+                tui.ApprovalScreen({"tool": "run_command", "args": {}, "approval_id": "a"}),
+                callback=lambda r: decided.append(r),
+            )
+
+    async with Harness().run_test() as pilot:
+        for _ in range(60):
+            if decided:
+                break
+            await pilot.pause(0.05)
+    assert decided == [None], "the card should close itself, sending nothing"
+
+
+def test_settled_elsewhere_needs_the_gateway_to_say_so(monkeypatch: pytest.MonkeyPatch) -> None:
+    from apps import surface
+
+    cards = {"approvals": [{"approval_id": "open"}]}
+    monkeypatch.setattr(surface, "get", lambda path, **kw: cards)
+    assert surface.settled_elsewhere("gone")
+    assert not surface.settled_elsewhere("open")
+    monkeypatch.setattr(surface, "get", lambda path, **kw: {})  # gateway unreachable
+    assert not surface.settled_elsewhere("gone")

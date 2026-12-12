@@ -58,13 +58,14 @@ def headline_style(hud: Hud) -> str:
     return "green" if hud.nominal else "yellow"
 
 
-class ApprovalScreen(ModalScreen[tuple[bool, str]]):
+class ApprovalScreen(ModalScreen[tuple[bool, str] | None]):
     """The approval card, as a modal that blocks the turn until answered.
 
     Bindings only — there is no default button and Enter does nothing. An action
     that reached this screen is one the policy engine decided a person must decide
     on, so it must cost a deliberate keystroke; escape denies, because the safe
-    reading of "walked away" is no.
+    reading of "walked away" is no. It dismisses with None once the card was
+    answered on another screen.
     """
 
     BINDINGS = [
@@ -86,6 +87,18 @@ class ApprovalScreen(ModalScreen[tuple[bool, str]]):
                 id="approval-card",
             )
             yield Label("[y] approve once   [s] approve for this session   [n]/esc deny")
+
+    def on_mount(self) -> None:
+        self.set_interval(1.0, self._check_elsewhere)
+
+    @work(thread=True, group="approval-check", exclusive=True)
+    def _check_elsewhere(self) -> None:
+        if _surface.settled_elsewhere(self._event["approval_id"]):
+            self.app.call_from_thread(self._closed_elsewhere)
+
+    def _closed_elsewhere(self) -> None:
+        if self.is_current:  # a key may have answered it a moment ago
+            self.dismiss(None)
 
     def action_decide(self, scope: str) -> None:
         self.dismiss((True, scope))
@@ -291,7 +304,11 @@ class MikeyHud(App[None]):
             args = json.dumps(ev["args"], ensure_ascii=False)[:120]
             self._write(f"[dim]→ {ev['tool']} {args}[/dim]{served_tag(ev, self._primary)}")
         elif kind == "approval_request":
-            approved, scope = self.call_from_thread(self._ask_approval, ev)
+            decision = self.call_from_thread(self._ask_approval, ev)
+            if decision is None:
+                self._write(_surface.ANSWERED_ELSEWHERE)
+                return
+            approved, scope = decision
             counted = send_approval(client, ev["approval_id"], approved, scope)
             self._write(
                 TOO_LATE if counted is False
@@ -318,7 +335,7 @@ class MikeyHud(App[None]):
         elif kind == "error":
             self._write(f"[red]error:[/red] {ev['message']}")
 
-    async def _ask_approval(self, ev: dict[str, Any]) -> tuple[bool, str]:
+    async def _ask_approval(self, ev: dict[str, Any]) -> tuple[bool, str] | None:
         return await self.push_screen_wait(ApprovalScreen(ev))
 
     # --- proactive ---

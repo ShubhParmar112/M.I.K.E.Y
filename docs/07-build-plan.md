@@ -18,7 +18,7 @@ One person, one desktop, one or two phones. Local model by default (llama3.2, 3B
 5. **Private data stays private on later turns.** A turn whose history, memories or recalls contain T0 data becomes T0, so a cloud model never sees it.
 6. **Only memories can be forgotten.** Forgetting a `DEVICE_REVOKED` event would have given the device its access back.
 7. **Missions run in the gateway** (`POST /v1/missions/{id}/run`), not in the CLI process, so their cards reach every surface. A mission cannot run twice at once.
-8. **A late answer is refused and said to be late.** Two surfaces can show one card; the first answer counts. Known limit: the desktop prompt stays open after the phone has answered.
+8. **A late answer is refused and said to be late.** Two surfaces can show one card; the first answer counts. The chat prompt and the HUD card check the gateway while they wait and close once another screen has answered.
 
 ## Phase 2: web client
 

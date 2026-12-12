@@ -530,45 +530,38 @@ def _handle_approval(
                 timeout_s,
             ),
         )
+    looked = time.monotonic()
+
+    def answered() -> bool:
+        """Whether the card was settled on another screen (the phone, the web page)."""
+        nonlocal looked
+        if time.monotonic() - looked < 0.5:
+            return False
+        looked = time.monotonic()
+        return _surface.settled_elsewhere(ev["approval_id"])
+
     if timeout_s is None:
-        answer = (
-            console.input("[yellow]approve? \\[y]es / \\[n]o / \\[s]ession: [/yellow]")
-            .strip()
-            .lower()
-        )
+        # One key, polled, so a card answered on the phone stops waiting here too.
+        console.print("[yellow]approve? \\[y]es / \\[n]o / \\[s]ession [dim](one key)[/dim][/yellow]")
+        answer = _await_key("yns", float("inf"), answered)
     else:
         console.print(
             f"[yellow]approve? \\[y]es / \\[n]o / \\[s]ession "
             f"[dim](one key · denied in {timeout_s:.0f}s if nobody answers)[/dim][/yellow]"
         )
         _show_voice("thinking")
-        looked = time.monotonic()
-
-        def answered() -> bool:
-            """Whether the card was settled on a screen instead."""
-            nonlocal looked
-            if time.monotonic() - looked < 0.5:
-                return False
-            looked = time.monotonic()
-            # An unreachable gateway is not an answer.
-            cards = _surface.get("/v1/approvals", timeout=1.0).get("approvals")
-            return cards is not None and all(
-                c["approval_id"] != ev["approval_id"] for c in cards
-            )
-
-        key = _await_key("yns", timeout_s, answered)
-        if key == "":
-            console.print("[dim]answered on another screen[/dim]")
-            return
-        if key is None:
-            console.print("[dim]no answer — denied, and still listening[/dim]")
-            _speak(mouth, "Nobody answered, so I've left it alone.")
-            if send_approval(client, ev["approval_id"], False, "once") is False:
-                console.print(TOO_LATE)
-            return
-        answer = key
-    approved = answer in ("y", "yes", "s", "session")
-    scope = "session" if answer in ("s", "session") else "once"
+        answer = _await_key("yns", timeout_s, answered)
+    if answer == "":
+        console.print(_surface.ANSWERED_ELSEWHERE)
+        return
+    if answer is None:
+        console.print("[dim]no answer — denied, and still listening[/dim]")
+        _speak(mouth, "Nobody answered, so I've left it alone.")
+        if send_approval(client, ev["approval_id"], False, "once") is False:
+            console.print(TOO_LATE)
+        return
+    approved = answer in ("y", "s")
+    scope = "session" if answer == "s" else "once"
     if send_approval(client, ev["approval_id"], approved, scope) is False:
         console.print(TOO_LATE)
 

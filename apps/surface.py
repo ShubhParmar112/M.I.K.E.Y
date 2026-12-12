@@ -107,6 +107,14 @@ def send_approval(
 
 
 TOO_LATE = "[yellow]too late: already decided on another device, or expired[/yellow]"
+ANSWERED_ELSEWHERE = "[dim]answered on another screen[/dim]"
+
+
+def settled_elsewhere(approval_id: str) -> bool:
+    """Whether the card is no longer open, because another surface answered it or it
+    expired. An unreachable gateway is not an answer."""
+    cards = get("/v1/approvals", timeout=1.0).get("approvals")
+    return cards is not None and all(c["approval_id"] != approval_id for c in cards)
 
 
 def get(path: str, *, timeout: float = 5.0, **params: Any) -> dict[str, Any]:
