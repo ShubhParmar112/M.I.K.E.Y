@@ -159,7 +159,9 @@ async def test_a_local_restart_after_the_answer_is_trimmed() -> None:
 def _guarded(loaded: list[str], captured: dict[str, Any], status: int = 200) -> httpx.MockTransport:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/ps":
-            return httpx.Response(200, json={"models": [{"name": n} for n in loaded]})
+            return httpx.Response(
+                200, json={"models": [{"name": n, "context_length": 4096} for n in loaded]}
+            )
         captured["body"] = json.loads(request.content)
         return httpx.Response(status, json={"message": {"content": "ok"}})
 
@@ -173,8 +175,8 @@ def _adapter(transport: httpx.MockTransport) -> OllamaAdapter:
 @pytest.mark.parametrize(
     ("free", "loaded", "want_ctx"),
     [
-        (1500, [], 4096),  # tight: load with a smaller window instead of crashing
-        (1500, ["llama3.2:latest"], 12288),  # already resident: keep its window, no reload
+        (2000, [], 4096),  # tight: load with a smaller window instead of crashing
+        (1000, ["llama3.2:latest"], 4096),  # already resident: keep the window it holds, no reload
     ],
 )
 async def test_low_memory_shrinks_the_window(
@@ -187,9 +189,9 @@ async def test_low_memory_shrinks_the_window(
 
 
 async def test_too_little_memory_refuses_without_calling(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(ollama_adapter, "free_memory_mb", lambda: 300)
+    monkeypatch.setattr(ollama_adapter, "free_memory_mb", lambda: 1000)
     captured: dict[str, Any] = {}
-    with pytest.raises(ModelUnavailable, match="300 MB"):
+    with pytest.raises(ModelUnavailable, match="1000 MB"):
         await _adapter(_guarded([], captured)).complete("s", [ChatMessage(role="user", text="hi")], [])
     assert "body" not in captured  # Ollama was never asked to load
 
@@ -206,3 +208,13 @@ def test_free_memory_reads_on_this_platform() -> None:
     assert free is None or free > 0  # None only where the platform gives no reading
     if sys.platform in ("win32", "linux"):
         assert free is not None
+
+
+async def test_timeout_is_not_reported_as_not_running() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow", request=request)
+
+    with pytest.raises(ModelUnavailable, match="timed out"):
+        await _adapter(httpx.MockTransport(handler)).complete(
+            "s", [ChatMessage(role="user", text="hi")], []
+        )

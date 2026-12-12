@@ -29,7 +29,9 @@ _SIZES_MB: dict[str, int] = {}  # pulled model name -> size on disk, filled with
 # shortcut: thresholds hand-set for llama3.2 on a 2 GB MX450 box; recalibrate on new hardware.
 LOW_MEMORY_HEADROOM_MB = 1536  # free RAM beyond the weights needed for the full window
 LOW_MEMORY_CTX = 4096  # the KV cache shrinks with the window: ~1 GB less at 12288 -> 4096
-MIN_FREE_MB = 768  # below this even the small window crashes the runner
+# Measured 2026-12-12 with Docker Desktop up: a cold load at 1357 MB free swapped past
+# the 300 s timeout; a reload at 2154 MB free answered in 57 s.
+MIN_FREE_MB = 1536
 UNKNOWN_MODEL_MB = 2048
 
 
@@ -200,15 +202,17 @@ class OllamaAdapter:
     def _names(self) -> tuple[str, str]:
         return self._model, self._model if ":" in self._model else f"{self._model}:latest"
 
-    async def _resident(self) -> bool:
-        """Whether Ollama already holds this model in memory (so no new load is needed)."""
+    async def _loaded_window(self) -> int | None:
+        """The context window Ollama holds this model with, or None if it is not loaded."""
         try:
             async with httpx.AsyncClient(timeout=3.0, transport=self._transport) as client:
                 resp = await client.get(f"{self._base_url}/api/ps")
-            loaded = {m.get("name") for m in resp.json().get("models", [])}
+            for m in resp.json().get("models", []):
+                if m.get("name") in self._names():
+                    return int(m.get("context_length") or self._num_ctx)
         except Exception:
-            return False
-        return bool(loaded & set(self._names()))
+            pass
+        return None
 
     async def _fit_window(self) -> int:
         """The context window this call can afford, or ModelUnavailable when loading
@@ -219,8 +223,9 @@ class OllamaAdapter:
         )
         if free is None or free >= model_mb + LOW_MEMORY_HEADROOM_MB:
             return self._num_ctx
-        if await self._resident():
-            return self._num_ctx  # already loaded: asking for another window would reload it
+        loaded = await self._loaded_window()
+        if loaded is not None:
+            return loaded  # any other window makes Ollama reload the model
         if free >= MIN_FREE_MB:
             return min(self._num_ctx, LOW_MEMORY_CTX)
         raise ModelUnavailable(
@@ -233,6 +238,10 @@ class OllamaAdapter:
         async with httpx.AsyncClient(timeout=300.0, transport=self._transport) as client:
             try:
                 resp = await client.post(f"{self._base_url}/api/chat", json=body)
+            except httpx.TimeoutException as exc:
+                raise ModelUnavailable(
+                    "ollama", "timed out (loading the model may be too slow with memory this short)"
+                ) from exc
             except httpx.TransportError as exc:
                 # As a fallback provider, "not running" is the common case — say so
                 # in terms the gateway can relay to the user.
