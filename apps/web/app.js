@@ -100,6 +100,52 @@ function approvalCard(card, onDone = () => {}) {
   return node;
 }
 
+// --- push: told about a card even with this page closed ---
+
+// Push needs HTTPS (tailscale serve) and, on an iPhone, the page added to the home screen.
+const pushable = "serviceWorker" in navigator && "PushManager" in window && isSecureContext;
+
+/** The push worker, once active. Not serviceWorker.ready: that waits for a worker
+ *  controlling this page, and one scoped to /app/ never controls "/". */
+async function pushWorker() {
+  const reg = await navigator.serviceWorker.register("/app/sw.js");
+  const pending = reg.installing ?? reg.waiting;
+  if (pending) {
+    await new Promise((done) => pending.addEventListener("statechange", () => pending.state === "activated" && done()));
+  }
+  return reg;
+}
+
+/** Offer the button, or quietly re-send a subscription the gateway may have lost. */
+async function pushState() {
+  if (!pushable || !$("pair").hidden) return;
+  const reg = await pushWorker();
+  const sub = await reg.pushManager.getSubscription();
+  const on = Boolean(sub) && Notification.permission === "granted";
+  $("push").hidden = on;
+  if (on) await guarded(() => wire.subscribe(sub.toJSON()));
+}
+
+async function enablePush() {
+  if ((await Notification.requestPermission()) !== "granted") {
+    return notice("Notifications are blocked for this page. Allow them in the browser's site settings first.");
+  }
+  const key = await guarded(wire.pushKey);
+  if (!key) return;
+  const raw = Uint8Array.from(atob(key.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
+  try {
+    const reg = await pushWorker();
+    const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: raw });
+    if (await guarded(() => wire.subscribe(sub.toJSON()))) {
+      $("push").hidden = true;
+      notice("Done. This device will be told when an approval is waiting.");
+    }
+  } catch (err) {
+    notice(`This browser would not turn on notifications: ${err.message}`);
+  }
+}
+$("push").addEventListener("click", enablePush);
+
 const waiting = new Map(); // approval id -> its card in the Approvals view
 
 async function pollApprovals() {
@@ -678,6 +724,7 @@ $("pair-form").addEventListener("submit", (e) => {
   location.hash = "chat";
   route();
   pollApprovals();
+  pushState();
 });
 
 addEventListener("hashchange", route);
@@ -688,4 +735,5 @@ function poll() {
 document.addEventListener("visibilitychange", poll);
 route();
 poll();
+pushState();
 setInterval(poll, POLL_MS);

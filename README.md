@@ -320,9 +320,21 @@ uv run mikey pair phone --url https://<that-address>.ts.net
 `mikey serve --bind lan` also works on your own WiFi, but over plain HTTP: anyone
 able to read that network's traffic could read the token.
 
-What it does not do: send push notifications (cards are checked every 4 seconds
-while the page is open), work while this computer is off, or finish a reply after
-the page is closed. A reply cut off that way is stopped and says so.
+**Notifications.** Over the Tailscale address, Approvals has a *Notify me on this
+device* button. After that the phone is told when a card is waiting, even with the
+page closed. On an iPhone, add the page to the home screen first (Share, then Add
+to Home Screen) and press the button there.
+
+The notification goes through your browser maker's push service (Google, Apple or
+Mozilla). It is encrypted to the phone and says only that an approval is waiting;
+which action, and why, stays on this computer until you open the page. No account
+or API key is involved: the gateway signs with a key it made itself
+(`push_vapid.pem` in MIKEY's home). A revoked device is told nothing more. If an
+iPhone never receives anything, set `MIKEY_PUSH_SUBJECT` to a real `mailto:`
+address; Apple can refuse the placeholder.
+
+What it does not do: work while this computer is off, or finish a reply after the
+page is closed. A reply cut off that way is stopped and says so.
 
 ## Reach: real projects, not just the sandbox
 

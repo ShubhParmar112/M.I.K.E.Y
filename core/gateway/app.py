@@ -38,6 +38,7 @@ from core.gateway.auth import (
     token_ok,
 )
 from core.gateway.devices import DeviceRegistry
+from core.gateway.push import Push
 from core.cost.governor import CostGovernor
 from core.events.schema import Event, EventType, Provenance
 from core.events.store import EventStore
@@ -267,6 +268,16 @@ class ApprovalDecision(BaseModel):
     scope: str = "once"  # "once" | "session"
 
 
+class PushKeys(BaseModel):
+    p256dh: str
+    auth: str
+
+
+class PushSubscription(BaseModel):
+    endpoint: str
+    keys: PushKeys
+
+
 class IngestRequest(BaseModel):
     path: str
 
@@ -340,6 +351,14 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
     # --- access control (E0) -------------------------------------------------
     token, token_created = ensure_token(config)
     devices = DeviceRegistry(events, config.device_id)
+    push = Push(config.home, config.push_subject)
+
+    def still_paired(client: str) -> bool:
+        """A phone revoked since it subscribed hears nothing more."""
+        name = client.removeprefix("device:")
+        return name == client or name in {d.name for d in devices.devices()}
+
+    approvals.on_create = lambda: push.announce(still_paired)
     ingest_lock = threading.Lock()
     origins = config.browser_origins()
     throttle = FailureThrottle()
@@ -452,6 +471,19 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
         )
         if not ok:
             raise HTTPException(404, "no such pending approval")
+        return {"ok": True}
+
+    @app.get("/v1/push/key")
+    async def push_key() -> dict[str, str]:
+        """The key a browser needs to subscribe; public by nature, behind the token anyway."""
+        return {"key": push.public_key()}
+
+    @app.post("/v1/push/subscriptions")
+    async def push_subscribe(sub: PushSubscription, request: Request) -> dict[str, bool]:
+        try:
+            push.subscribe(sub.endpoint, sub.keys.p256dh, sub.keys.auth, request.state.client)
+        except ValueError as exc:
+            raise HTTPException(422, f"not a usable push subscription: {exc}") from exc
         return {"ok": True}
 
     @app.get("/v1/traces")

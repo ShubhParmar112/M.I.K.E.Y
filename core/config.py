@@ -93,6 +93,11 @@ class Config:
     # MIKEY_PROVIDER=claude: the Claude Code login on this computer, no API key.
     # "sonnet" and "haiku" follow the latest model of that name.
     claude_model: str = field(default_factory=lambda: os.environ.get("MIKEY_CLAUDE_MODEL", "sonnet"))
+    # Push services require a contact for whoever sends; Apple refuses a made-up
+    # local one, so an iPhone may need a real mailto: or https: address here.
+    push_subject: str = field(
+        default_factory=lambda: os.environ.get("MIKEY_PUSH_SUBJECT", "mailto:push@example.com")
+    )
     ollama_base_url: str = field(
         # Not "localhost": Windows tries IPv6 first, where Ollama is not listening, and
         # that cost two seconds on every call.

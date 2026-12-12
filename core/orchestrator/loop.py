@@ -14,7 +14,7 @@ import subprocess
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from datetime import timedelta
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 
 from core.config import Config
 from core.context.assembly import ContextAssembler
@@ -127,6 +127,8 @@ class ApprovalRegistry:
     def __init__(self) -> None:
         self._pending: dict[str, asyncio.Future[tuple[bool, str, str]]] = {}
         self._cards: dict[str, dict[str, Any]] = {}
+        # Called once per new card; the gateway uses it to tell a phone.
+        self.on_create: Callable[[], None] | None = None
 
     def create(
         self, approval_id: str, card: dict[str, Any] | None = None
@@ -134,6 +136,11 @@ class ApprovalRegistry:
         fut: asyncio.Future[tuple[bool, str, str]] = asyncio.get_event_loop().create_future()
         self._pending[approval_id] = fut
         self._cards[approval_id] = {**(card or {}), "created": now().isoformat()}
+        if self.on_create is not None:
+            try:
+                self.on_create()
+            except Exception:  # noqa: BLE001 — a failed notification must not lose the card
+                pass
         return fut
 
     def pending(self) -> list[dict[str, Any]]:

@@ -50,6 +50,8 @@ export const forget = (id) => json("/v1/memory/forget", post({ event_id: id }));
 export const entities = () => json("/v1/graph?limit=30").then((r) => r.entities);
 export const related = (name) => json(`/v1/graph?entity=${enc(name)}`);
 export const turns = () => json("/v1/traces?limit=30").then((r) => r.turns);
+export const pushKey = () => json("/v1/push/key").then((r) => r.key);
+export const subscribe = (sub) => json("/v1/push/subscriptions", post(sub));
 export const trace = (id) => json(`/v1/traces/${enc(id)}`).then((r) => r.spans);
 
 /** Send a decision. False means it came too late: decided elsewhere, or expired. */

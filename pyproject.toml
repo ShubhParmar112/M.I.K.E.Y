@@ -15,6 +15,7 @@ dependencies = [
     # `mikey pair` only — pure Python, no image libraries pulled in, and the
     # command degrades to printing the URL if it is ever missing.
     "qrcode>=8.2",
+    "cryptography>=43",
 ]
 
 [project.optional-dependencies]
