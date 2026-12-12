@@ -5,13 +5,22 @@ response parsing, the warm-keep/output-cap options, and availability signalling
 from __future__ import annotations
 
 import json
+import sys
 from typing import Any
 
 import httpx
 import pytest
 
 from core.models.gateway import ChatMessage, ModelUnavailable
+from core.models import ollama_adapter
 from core.models.ollama_adapter import OllamaAdapter
+
+_REAL_FREE_MEMORY = ollama_adapter.free_memory_mb  # before the fixture patches it
+
+@pytest.fixture(autouse=True)
+def _plenty_of_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The real box may be short on RAM; tests must not depend on it.
+    monkeypatch.setattr(ollama_adapter, "free_memory_mb", lambda: 64_000)
 
 TOOLS = [
     {
@@ -145,3 +154,55 @@ async def test_a_local_restart_after_the_answer_is_trimmed() -> None:
     )
     assert resp.text == answer
     assert len(bodies) == 1
+
+
+def _guarded(loaded: list[str], captured: dict[str, Any], status: int = 200) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": [{"name": n} for n in loaded]})
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(status, json={"message": {"content": "ok"}})
+
+    return httpx.MockTransport(handler)
+
+
+def _adapter(transport: httpx.MockTransport) -> OllamaAdapter:
+    return OllamaAdapter("http://localhost:11434", "llama3.2", transport=transport, num_ctx=12288)
+
+
+@pytest.mark.parametrize(
+    ("free", "loaded", "want_ctx"),
+    [
+        (1500, [], 4096),  # tight: load with a smaller window instead of crashing
+        (1500, ["llama3.2:latest"], 12288),  # already resident: keep its window, no reload
+    ],
+)
+async def test_low_memory_shrinks_the_window(
+    monkeypatch: pytest.MonkeyPatch, free: int, loaded: list[str], want_ctx: int
+) -> None:
+    monkeypatch.setattr(ollama_adapter, "free_memory_mb", lambda: free)
+    captured: dict[str, Any] = {}
+    await _adapter(_guarded(loaded, captured)).complete("s", [ChatMessage(role="user", text="hi")], [])
+    assert captured["body"]["options"]["num_ctx"] == want_ctx
+
+
+async def test_too_little_memory_refuses_without_calling(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ollama_adapter, "free_memory_mb", lambda: 300)
+    captured: dict[str, Any] = {}
+    with pytest.raises(ModelUnavailable, match="300 MB"):
+        await _adapter(_guarded([], captured)).complete("s", [ChatMessage(role="user", text="hi")], [])
+    assert "body" not in captured  # Ollama was never asked to load
+
+
+async def test_runner_crash_is_unavailable_not_a_raw_500() -> None:
+    with pytest.raises(ModelUnavailable, match="runner failed"):
+        await _adapter(_guarded([], {}, status=500)).complete(
+            "s", [ChatMessage(role="user", text="hi")], []
+        )
+
+
+def test_free_memory_reads_on_this_platform() -> None:
+    free = _REAL_FREE_MEMORY()
+    assert free is None or free > 0  # None only where the platform gives no reading
+    if sys.platform in ("win32", "linux"):
+        assert free is not None

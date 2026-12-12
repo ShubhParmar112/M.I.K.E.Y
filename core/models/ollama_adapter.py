@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from typing import Any
 
 import httpx
@@ -21,6 +22,41 @@ RESAMPLE_REPEAT_PENALTY = 1.3
 # Ollama is a localhost round-trip; asking it once per adapter build is free,
 # asking it per turn would not be.
 _TAGS_CACHE: dict[str, tuple[str, ...]] = {}
+_SIZES_MB: dict[str, int] = {}  # pulled model name -> size on disk, filled with the tags
+
+# Memory guard. Ollama does not refuse a load it has no room for: its runner dies
+# mid-load and the turn fails with a 500 (seen with Docker Desktop holding the RAM).
+# shortcut: thresholds hand-set for llama3.2 on a 2 GB MX450 box; recalibrate on new hardware.
+LOW_MEMORY_HEADROOM_MB = 1536  # free RAM beyond the weights needed for the full window
+LOW_MEMORY_CTX = 4096  # the KV cache shrinks with the window: ~1 GB less at 12288 -> 4096
+MIN_FREE_MB = 768  # below this even the small window crashes the runner
+UNKNOWN_MODEL_MB = 2048
+
+
+def free_memory_mb() -> int | None:
+    """Physical RAM available right now, or None where it cannot be read."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            class _Status(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong)] + [
+                    (n, ctypes.c_ulonglong)
+                    for n in ("total", "avail", "tpage", "apage", "tvirt", "avirt", "aext")
+                ]
+
+            status = _Status()
+            status.dwLength = ctypes.sizeof(status)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return None
+            return int(status.avail // 2**20)
+        with open("/proc/meminfo", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
 
 
 def installed_models(base_url: str) -> tuple[str, ...]:
@@ -31,7 +67,9 @@ def installed_models(base_url: str) -> tuple[str, ...]:
     try:
         resp = httpx.get(f"{key}/api/tags", timeout=3.0)
         resp.raise_for_status()
-        names = tuple(m["name"] for m in resp.json().get("models", []))
+        models = resp.json().get("models", [])
+        names = tuple(m["name"] for m in models)
+        _SIZES_MB.update({m["name"]: int(m.get("size", 0)) // 2**20 for m in models})
     except Exception:
         names = ()
     _TAGS_CACHE[key] = names
@@ -142,6 +180,9 @@ class OllamaAdapter:
                 for t in tools
             ]
 
+        num_ctx = await self._fit_window()
+        if num_ctx != self._num_ctx:
+            body["options"]["num_ctx"] = num_ctx
         answer = clean_reply(await self._post(body))
 
         async def resample() -> ModelResponse:
@@ -155,6 +196,38 @@ class OllamaAdapter:
             return await self._post(retry_body)
 
         return await recover_collapse(answer, resample)
+
+    def _names(self) -> tuple[str, str]:
+        return self._model, self._model if ":" in self._model else f"{self._model}:latest"
+
+    async def _resident(self) -> bool:
+        """Whether Ollama already holds this model in memory (so no new load is needed)."""
+        try:
+            async with httpx.AsyncClient(timeout=3.0, transport=self._transport) as client:
+                resp = await client.get(f"{self._base_url}/api/ps")
+            loaded = {m.get("name") for m in resp.json().get("models", [])}
+        except Exception:
+            return False
+        return bool(loaded & set(self._names()))
+
+    async def _fit_window(self) -> int:
+        """The context window this call can afford, or ModelUnavailable when loading
+        the model now would crash Ollama for lack of RAM."""
+        free = free_memory_mb()
+        model_mb = next(
+            (_SIZES_MB[n] for n in self._names() if _SIZES_MB.get(n)), UNKNOWN_MODEL_MB
+        )
+        if free is None or free >= model_mb + LOW_MEMORY_HEADROOM_MB:
+            return self._num_ctx
+        if await self._resident():
+            return self._num_ctx  # already loaded: asking for another window would reload it
+        if free >= MIN_FREE_MB:
+            return min(self._num_ctx, LOW_MEMORY_CTX)
+        raise ModelUnavailable(
+            "ollama",
+            f"only {free} MB of memory is free, too little to load {self._model} "
+            "(close Docker Desktop or other large apps); fixed commands still work",
+        )
 
     async def _post(self, body: dict[str, Any]) -> ModelResponse:
         async with httpx.AsyncClient(timeout=300.0, transport=self._transport) as client:
@@ -170,6 +243,10 @@ class OllamaAdapter:
                 raise ModelUnavailable(
                     "ollama", f"model '{self._model}' not pulled (run: ollama pull {self._model})"
                 )
+            if resp.status_code >= 500:
+                # Usually the runner dying for lack of memory; the server itself survives,
+                # so the next turn can load again once memory is back.
+                raise ModelUnavailable("ollama", f"model runner failed: {resp.text[:200]}")
             resp.raise_for_status()
             data = resp.json()
 

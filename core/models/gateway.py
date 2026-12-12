@@ -297,6 +297,9 @@ class ModelGateway:
                     self._sideline(adapter, exc)
 
         primary_err = errors[0]
+        if len(errors) == 1 and primary_err.provider == "ollama":
+            # Local is the only link: "install Ollama" would be wrong advice here.
+            raise RuntimeError(f"the local model is unavailable: {primary_err.reason}") from primary_err
         if len(errors) == 1:  # nothing to fall back to
             hint = (
                 f" retry in ~{int(primary_err.retry_after)}s"
