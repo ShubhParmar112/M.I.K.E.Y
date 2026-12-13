@@ -241,6 +241,10 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "target": {"type": "string", "description": "an app, website, URL, file name or project file path"},
                 "line": {"type": "integer", "description": "line to jump to, for a file"},
+                "device": {
+                    "type": "string", "enum": ["computer", "phone"],
+                    "description": "where to open it; the phone only when they are talking from it",
+                },
             },
             "required": ["target"],
         },

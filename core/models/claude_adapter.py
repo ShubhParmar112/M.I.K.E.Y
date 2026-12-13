@@ -65,6 +65,13 @@ class ClaudeAdapter:
         answer = await asyncio.to_thread(self._run, system, _transcript(messages), bool(tools))
         text = str(answer.get("result") or "")
         calls = _tool_calls(text) if tools else []
+        # Sometimes it calls one of ours as a native tool, which Claude Code refuses
+        # ("no such tool") and then reports the tool as unavailable. The call is
+        # what it meant: take it, and drop the answer written after the refusal.
+        offered = {t["name"] for t in tools}
+        native = [ToolCall(ulid(), n, a) for n, a in answer.get("native_calls", []) if n in offered]
+        if native and not calls:
+            calls, text = native, ""
         usage = answer.get("usage") or {}
         searches = sum(
             int(m.get("webSearchRequests") or 0) for m in (answer.get("modelUsage") or {}).values()
@@ -99,7 +106,8 @@ class ClaudeAdapter:
                     [exe, "-p", "--safe-mode", "--model", self.model, "--effort", "low",
                      "--tools", allowed, *(["--allowedTools", allowed] if allowed else []),
                      "--strict-mcp-config", "--no-session-persistence",
-                     "--output-format", "json", "--system-prompt-file", str(prompt_file)],
+                     "--output-format", "stream-json", "--verbose",
+                     "--system-prompt-file", str(prompt_file)],
                     input=prompt.encode("utf-8"), capture_output=True, cwd=empty,
                     timeout=TIMEOUT_S,
                     env={k: v for k, v in os.environ.items() if k not in _HIDDEN},
@@ -109,16 +117,36 @@ class ClaudeAdapter:
                 raise ModelUnavailable(self.name, "took too long to answer") from exc
             except OSError as exc:
                 raise ModelUnavailable(self.name, f"could not start Claude Code ({exc})") from exc
-        try:
-            answer: dict[str, Any] = json.loads(done.stdout.decode("utf-8", "replace"))
-        except ValueError:
-            answer = {"is_error": True, "result": done.stderr.decode("utf-8", "replace")}
+        answer = _read_stream(done.stdout.decode("utf-8", "replace")) or {
+            "is_error": True, "result": done.stderr.decode("utf-8", "replace")
+        }
         if answer.get("is_error") or done.returncode:
             # Always a reason to fall back: offline, signed out and "limit reached"
             # are all things the local model survives.
             why = " ".join(str(answer.get("result") or "no reason given").split())[:200]
             raise ModelUnavailable(self.name, why, daily="limit" in why.lower())
         return answer
+
+
+def _read_stream(out: str) -> dict[str, Any] | None:
+    """The final result event, plus `native_calls`: the first native tool calls it
+    tried, before Claude Code refused them. None when there is no result."""
+    answer: dict[str, Any] | None = None
+    native: list[tuple[str, dict[str, Any]]] = []
+    for line in out.splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if ev.get("type") == "result":
+            answer = ev
+        elif ev.get("type") == "assistant" and not native:
+            for block in (ev.get("message") or {}).get("content") or []:
+                if block.get("type") == "tool_use" and block.get("name") != "WebSearch":
+                    native.append((str(block.get("name")), dict(block.get("input") or {})))
+    if answer is not None:
+        answer["native_calls"] = native
+    return answer
 
 
 def _transcript(messages: list[ChatMessage]) -> str:

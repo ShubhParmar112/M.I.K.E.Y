@@ -344,6 +344,15 @@ then a few seconds each. The gateway loads its own copy of the model, so with
 `mikey jarvis` running too, two copies are in memory. Opened on this computer, the
 Voice tab still follows the `mikey jarvis` session as before.
 
+**Opening apps on the phone.** Asked from the phone (Chat or Voice), "open Google
+Photos" opens it on the phone, not the computer; "on my laptop" still means the
+laptop. MIKEY can also hand an app something through its link: a WhatsApp or SMS
+draft, a call, a Maps destination, or one of your Shortcuts by name
+(`shortcuts://run-shortcut?name=...`), which reaches anything Shortcuts can do,
+alarms and timers included. Known apps are listed in `core/reach/phone.py`. What it
+cannot do on any iPhone: see inside an app, read your messages or photos, or send
+anything without you pressing send. Apple allows no app to do that.
+
 What it does not do: work while this computer is off, or finish a reply after the
 page is closed. A reply cut off that way is stopped and says so.
 

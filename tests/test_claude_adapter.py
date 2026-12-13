@@ -20,12 +20,13 @@ TOOL = {"name": "fs_read", "description": "read a file", "input_schema": {"type"
 
 @pytest.fixture
 def claude(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    seen: dict[str, Any] = {"answer": {"result": "Two, sir.", "is_error": False}}
+    seen: dict[str, Any] = {"answer": {"result": "Two, sir.", "is_error": False}, "before": []}
 
     def run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
         system = Path(argv[argv.index("--system-prompt-file") + 1]).read_text("utf-8")
         seen.update(argv=argv, system=system, prompt=kw["input"].decode(), env=kw["env"])
-        return subprocess.CompletedProcess(argv, 0, json.dumps(seen["answer"]).encode(), b"")
+        lines = [*seen["before"], {"type": "result", **seen["answer"]}]
+        return subprocess.CompletedProcess(argv, 0, "\n".join(map(json.dumps, lines)).encode(), b"")
 
     monkeypatch.setattr(claude_adapter.shutil, "which", lambda _: "claude")
     monkeypatch.setattr(claude_adapter.subprocess, "run", run)
@@ -61,6 +62,21 @@ async def test_it_asks_for_our_tools_and_reads_their_results(claude: dict[str, A
         ChatMessage("tool_result", "hello", tool_call_id="1"),
     ], [TOOL])
     assert "<tool_result>\nhello\n</tool_result>" in claude["prompt"]
+
+
+async def test_a_native_call_to_our_tool_is_taken_as_meant(claude: dict[str, Any]) -> None:
+    """It called `open` natively, Claude Code refused, and it said the tool was missing."""
+    claude["before"] = [{"type": "assistant", "message": {"content": [
+        {"type": "text", "text": "Opening."},
+        {"type": "tool_use", "name": "fs_read", "input": {"path": "a.txt"}},
+        {"type": "tool_use", "name": "Bash", "input": {"command": "ls"}},  # not ours: dropped
+    ]}}, {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "fs_read", "input": {"path": "retry.txt"}},
+    ]}}]
+    claude["answer"]["result"] = "The tool wasn't available, sir."
+    resp = await ClaudeAdapter().complete("s", [ChatMessage("user", "read a.txt")], [TOOL])
+    assert [(c.name, c.arguments) for c in resp.tool_calls] == [("fs_read", {"path": "a.txt"})]
+    assert resp.text == ""
 
 
 async def test_an_answer_from_the_web_is_untrusted(claude: dict[str, Any]) -> None:

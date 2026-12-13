@@ -237,6 +237,8 @@ class TurnRequest(BaseModel):
     #: only asks for a spoken rendering alongside it. Empty = typed, or spoken in
     #: the written language, so there is nothing extra to produce.
     spoken_language: str = ""
+    #: "phone" when the person is on their phone, so `open` acts there.
+    surface: str = Field(default="", pattern="^(|phone)$")
 
 
 class VoiceState(BaseModel):
@@ -459,7 +461,8 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
     async def run_turn(req: TurnRequest) -> StreamingResponse:
         async def sse() -> Any:
             async for ev in orch.run_turn(
-                req.session_id, req.input, spoken_language=req.spoken_language
+                req.session_id, req.input, spoken_language=req.spoken_language,
+                surface=req.surface,
             ):
                 yield f"data: {stream_event_json(ev)}\n\n"
 

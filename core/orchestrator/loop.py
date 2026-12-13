@@ -113,6 +113,22 @@ class StreamEvent:
 
 #: Recorded as the "brain" of a turn that no model took part in.
 REFLEX_BRAIN = "reflex"
+#: Instant requests that act on this computer's screen or sound. Asked from the phone,
+#: they go to the model instead, which can open things on the phone.
+COMPUTER_ONLY_REFLEXES = frozenset({
+    "open_all", "open_app", "open_file", "open_site", "web_search", "youtube", "lock",
+    "mute", "unmute", "volume", "volume_up", "volume_down", "play_pause", "next_track",
+    "previous_track",
+})
+ON_PHONE = (
+    "\n\nThey are talking to you from their phone. `open` opens apps and links on the "
+    "phone (device \"phone\", the default now): an app by name ('google photos', "
+    "'whatsapp'), or a link that hands it something, e.g. whatsapp://send?text=..., "
+    "sms:NUMBER&body=..., tel:NUMBER, comgooglemaps://?daddr=PLACE, or "
+    "shortcuts://run-shortcut?name=NAME to run one of their Shortcuts (alarms, timers, "
+    "messages, anything Shortcuts can do). You cannot see inside phone apps. Use device "
+    "\"computer\" only when they ask for the computer."
+)
 
 
 class ApprovalRegistry:
@@ -207,13 +223,15 @@ class Orchestrator:
         )
 
     async def run_turn(
-        self, session_id: str, user_input: str, *, spoken_language: str = ""
+        self, session_id: str, user_input: str, *, spoken_language: str = "", surface: str = ""
     ) -> AsyncIterator[StreamEvent]:
+        """`surface` "phone": the person is on their phone, where `open` acts."""
         turn_id = ulid()
+        on_phone = surface == "phone"
         if self._reflex is not None:
             # In a thread: matching "open ..." can mean asking Windows what is installed.
             request = await asyncio.to_thread(self._reflex.hear, user_input)
-            if request is not None:
+            if request is not None and not (on_phone and request.action in COMPUTER_ONLY_REFLEXES):
                 yield StreamEvent(
                     "status",
                     {"turn_id": turn_id, "provider": self._gateway.provider,
@@ -264,6 +282,8 @@ class Orchestrator:
                 spoken_language, written_language
             )
             ctx = replace(ctx, system=ctx.system + extra)
+        if on_phone:
+            ctx = replace(ctx, system=ctx.system + ON_PHONE)
         self._memory.record(
             Event(
                 type=EventType.USER_MESSAGE.value,
@@ -567,6 +587,12 @@ class Orchestrator:
                             # manager that returns otherwise.
                             outcome = await self._mcp.call(tc.name, tc.arguments)
                             result = ExecResult(outcome.ok, outcome.output, outcome.tainted)
+                        elif tc.name == "open" and tc.arguments.get(
+                            "device", "phone" if on_phone else "computer"
+                        ) == "phone":
+                            result, link = self._phone_open(tc.arguments, on_phone)
+                            if link is not None:
+                                yield StreamEvent("phone_open", link)
                         elif tc.name in ("open", "screen"):
                             # In a thread: it may look through folders or wait for an app.
                             result = await asyncio.to_thread(
@@ -1035,6 +1061,30 @@ class Orchestrator:
             return ExecResult(True, msg, False)
 
         return ExecResult(False, f"unknown in-process tool: {name}", False)
+
+    @staticmethod
+    def _phone_open(
+        args: dict[str, Any], on_phone: bool
+    ) -> tuple[ExecResult, dict[str, str] | None]:
+        """What `open` does when it is meant for the phone: the link for the page to
+        open, or why there is none."""
+        from core.reach.phone import APPS, phone_link
+
+        if not on_phone:
+            return ExecResult(
+                False, "They are not talking from their phone, so nothing can open there. "
+                "Ask them to ask from the phone.", False,
+            ), None
+        found = phone_link(str(args.get("target", "")))
+        if found is None:
+            return ExecResult(
+                False, f"No known way to open '{args.get('target')}' on an iPhone. Apps it can "
+                f"open: {', '.join(sorted(APPS))}. Or use an app's link (name://), an "
+                "https:// address, or shortcuts://run-shortcut?name=NAME for one of their "
+                "Shortcuts.", False,
+            ), None
+        name, url = found
+        return ExecResult(True, f"Opened {name} on their phone.", False), {"name": name, "url": url}
 
     def _call_reach_tool(self, name: str, args: dict[str, Any]) -> ExecResult:
         """Tools that act outside the sandbox, on things the user registered.

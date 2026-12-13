@@ -247,7 +247,20 @@ function settleCard(state) {
 
 // One renderer per StreamEvent kind. tests/test_web.py fails if the gateway can
 // send a kind that is missing here.
+const phoneLink = ({ name, url }) => el("a", { href: url }, `Open ${name}`);
+
+/** Open what Mikey opened on this phone. The link stays on screen in case iOS wanted a tap. */
+function openOnPhone(ev) {
+  location.href = ev.url;
+  return phoneLink(ev);
+}
+
+const SURFACE = HERE ? "" : "phone";
+
 const RENDER = {
+  phone_open(ev) {
+    say(el("p", openOnPhone(ev)));
+  },
   status(ev, state) {
     Object.assign(state, { provider: ev.provider, brain: ev.brain, turn: ev.turn_id });
   },
@@ -281,7 +294,7 @@ async function runTurn(text) {
   try {
     await guarded(async () => {
       try {
-        for await (const ev of wire.turn(session, text, stop.signal)) {
+        for await (const ev of wire.turn(session, text, stop.signal, "", SURFACE)) {
           if (ev.kind !== "approval_request") settleCard(state);
           RENDER[ev.kind]?.(ev, state);
           finished ||= ev.kind === "final" || ev.kind === "error";
@@ -488,6 +501,7 @@ function turnDetail(turn) {
     el("li", toolName(s.tool), s.ok === null ? el("span.muted", "working") : s.ok ? el("span.ok", "done") : el("span.bad", "failed")));
   const answer = turn.answer;
   return [
+    turn.opened ? el("section", el("h2", "Opened"), el("ul.rows.links", ...turn.opened.map((o) => el("li", phoneLink(o))))) : null,
     steps.length ? el("section", el("h2", "What it did"), el("ul.rows", ...steps)) : null,
     sources.length ? el("section", el("h2", "Sources"), el("ul.rows.links", ...sources.map(sourceLink))) : null,
     answer
@@ -644,8 +658,12 @@ async function phoneAsk(clip) {
   phoneNow.state = "thinking";
   let final = null;
   await guarded(async () => {
-    for await (const ev of wire.turn(phoneSession, heard.text, undefined, heard.language)) {
+    for await (const ev of wire.turn(phoneSession, heard.text, undefined, heard.language, "phone")) {
       if (ev.kind === "action") turn.steps.push({ tool: ev.tool, ok: null });
+      else if (ev.kind === "phone_open") {
+        (turn.opened ??= []).push(ev);
+        openOnPhone(ev);
+      }
       else if (ev.kind === "action_result") {
         const step = turn.steps.findLast((s) => s.tool === ev.tool && s.ok === null);
         if (step) step.ok = ev.ok;

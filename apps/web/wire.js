@@ -72,8 +72,8 @@ export async function decide(id, approved, scope) {
 }
 
 /** Yield each event of one turn. Aborting the signal cancels the turn on the server. */
-export async function* turn(session, input, signal, spoken_language = "") {
-  const resp = await call("/v1/turns", { ...post({ session_id: session, input, spoken_language }), signal });
+export async function* turn(session, input, signal, spoken_language = "", surface = "") {
+  const resp = await call("/v1/turns", { ...post({ session_id: session, input, spoken_language, surface }), signal });
   if (!resp.ok) throw new Error(`The gateway answered ${resp.status}.`);
   const reader = resp.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = "";
