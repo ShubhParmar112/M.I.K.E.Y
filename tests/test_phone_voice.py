@@ -17,7 +17,17 @@ from core.gateway.app import create_app
 from core.gateway.auth import read_token
 from core.voice import listen
 
-pytest.importorskip("faster_whisper")
+
+
+def _whisper_loads() -> bool:
+    try:
+        import faster_whisper  # noqa: F401
+    except ImportError:  # also when installed but its engine cannot load, as on CI's Linux
+        return False
+    return True
+
+
+needs_whisper = pytest.mark.skipif(not _whisper_loads(), reason="faster-whisper cannot load here")
 
 
 def _wav(seconds: float = 0.5, rate: int = 44_100) -> bytes:
@@ -41,6 +51,7 @@ class _Fake:
         return listen.Transcript(text="what time is it", language="hi", confidence=0.99)
 
 
+@needs_whisper
 def test_a_recording_is_decoded_to_whisper_input() -> None:
     fake = _Fake()
     heard = listen.transcribe_recording(fake, _wav())
@@ -61,12 +72,14 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):  # noqa: ANN201
         yield c
 
 
+@needs_whisper
 def test_the_phone_gets_text_and_language(client: TestClient) -> None:
     resp = client.post("/v1/voice/hear", content=_wav(), headers={"Content-Type": "audio/wav"})
     assert resp.status_code == 200
     assert resp.json() == {"text": "what time is it", "language": "hi"}
 
 
+@needs_whisper
 def test_junk_and_empty_recordings_are_refused(client: TestClient) -> None:
     assert client.post("/v1/voice/hear", content=b"").status_code == 422
     assert client.post("/v1/voice/hear", content=b"not audio at all").status_code == 422
