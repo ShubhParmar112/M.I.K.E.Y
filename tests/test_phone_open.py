@@ -94,3 +94,15 @@ async def test_an_instant_open_from_the_phone_goes_to_the_model(tmp_path: Path, 
     seen = await _run(orch, "open spotify", surface="phone")
     assert [ev.data["url"] for ev in seen if ev.kind == "phone_open"] == ["spotify://"]
     assert model.calls, "the model was asked, not the computer-side reflex"
+
+
+async def test_five_apps_at_once_each_open_or_say_what_can(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The turn that failed on the iPhone: several apps in one go, one with no public link."""
+    monkeypatch.setenv("MIKEY_HOME", str(tmp_path))
+    wanted = ["whatsapp", "spotify", "calculator", "youtube", "google maps"]
+    calls = [ToolCall(id=ulid(), name="open", arguments={"target": t}) for t in wanted]
+    orch, _ = _orch(tmp_path, [ModelResponse(text="", tool_calls=calls), ModelResponse(text="Done.", tool_calls=[])])
+    seen = await _run(orch, "open any five apps at random", surface="phone")
+    assert [ev.data["name"] for ev in seen if ev.kind == "phone_open"] == ["whatsapp", "spotify", "youtube", "google maps"]
+    missed = [ev.data for ev in seen if ev.kind == "action_result" and not ev.data["ok"]]
+    assert len(missed) == 1 and "calculator" in missed[0]["output"] and "whatsapp" in missed[0]["output"]
