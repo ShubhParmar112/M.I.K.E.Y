@@ -30,7 +30,7 @@ A test lists every `StreamEvent` kind in the source and fails if `app.js` has no
 
 ## Phase 3: phone
 
-The same page at phone width, over Tailscale (`tailscale serve` gives HTTPS). Approvals are polled every 4 seconds while the page is visible. Web Push tells the phone when a card is waiting (`core/gateway/push.py`): the payload is encrypted (RFC 8291) and says only that an approval is waiting, the gateway signs with its own VAPID key, and a revoked device's subscription is skipped.
+The same page at phone width, over Tailscale (`tailscale serve` gives HTTPS). Approvals are polled every 4 seconds while the page is visible. Web Push tells the phone when a card is waiting (`core/gateway/push.py`): the payload is encrypted (RFC 8291) and says only that an approval is waiting, the gateway signs with its own VAPID key, and a revoked device's subscription is skipped. Voice on the phone records with the phone's microphone, sends the clip to `POST /v1/voice/hear`, where the computer's Whisper turns it into text, then runs an ordinary turn and speaks the answer with the phone's own speech synthesis.
 
 ## Phase 4: calendar and mail
 
@@ -48,7 +48,6 @@ Result on 50 cases: hit@1 85%, hit@3 90%, MRR 0.871, no false positives. Four ar
 
 ## Later
 
-- **Voice input on the phone.** Needs HTTPS and its own design.
 - **Monthly and yearly calendar repeats.** Daily and weekly ones are followed (`core/proactive/agenda.py`).
 - **Encrypted sync.** Still deferred by 06 §6 until a month of phone use shows the desktop must be on.
 - **Local training.** The exporter exists. The GPU here is an MX450 with 2 GB, which cannot fine-tune a 3B model.

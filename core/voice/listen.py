@@ -16,6 +16,7 @@ stop talking is the difference between a conversation and a walkie-talkie.
 from __future__ import annotations
 
 import contextlib
+import io
 import queue
 import re
 import threading
@@ -206,6 +207,19 @@ class WhisperTranscriber:
             segments, info = self._model.transcribe(audio.flatten(), **options)
             text = " ".join(segment.text.strip() for segment in segments).strip()
         return Transcript(text=text, language=language, confidence=confidence)
+
+
+def transcribe_recording(transcriber: Transcriber, data: bytes) -> Transcript:
+    """A clip recorded on another device (the phone), in whatever container its
+    browser chose: mp4 on an iPhone, webm on Android. Decoded here, so the sound
+    never leaves this computer either."""
+    try:
+        from faster_whisper import decode_audio
+    except ImportError as exc:
+        raise MicrophoneUnavailable(
+            "faster-whisper is not installed (uv sync --extra voice)"
+        ) from exc
+    return transcriber.transcribe(decode_audio(io.BytesIO(data), sampling_rate=SAMPLE_RATE))
 
 
 class Loudness:

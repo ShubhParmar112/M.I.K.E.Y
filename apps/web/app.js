@@ -1,7 +1,7 @@
 // Renders what wire.js yields. All text goes in through textContent: replies,
 // previews and memories can contain text written by strangers.
 
-import { LISTENER, ears } from "./ears.js";
+import { HERE, LISTENER, ears } from "./ears.js";
 import { reactor } from "./reactor.js";
 import * as wire from "./wire.js";
 
@@ -451,13 +451,13 @@ function openTrace(id) {
 
 const VOICE = {
   off: "Voice is off",
-  asleep: "Say “hey Mikey”",
-  listening: "Listening",
+  asleep: HERE ? "Say “hey Mikey”" : "Tap Talk, then speak",
+  listening: HERE ? "Listening" : "Listening. Tap Done when you’ve finished",
   hearing: "Making out what you said",
   thinking: "Thinking",
   speaking: "Speaking",
 };
-const PRESS = { asleep: ["talk", "Talk"], speaking: ["stop", "Stop"] };
+const PRESS = { asleep: ["talk", "Talk"], speaking: ["stop", "Stop"], ...(HERE ? {} : { listening: ["done", "Done"] }) };
 const LISTEN_MS = 100;
 
 const put = (id, text) => $(id).textContent !== text && ($(id).textContent = text);
@@ -575,11 +575,108 @@ function showVoice(now) {
   if (now.state === "off") put("voice-said", "Run mikey jarvis on your computer to start it");
 }
 
+// --- voice on the phone: its own microphone and speaker, the computer's Whisper ---
+
+const MAX_TALK_MS = 60_000;
+const phoneNow = { state: "asleep", level: 0, turns: [] };
+const phoneSession = newSession();
+let recorder = null;
+const voiceOut = new Audio();
+// A tenth of a second of silence: an iPhone lets a page play sound later only if it played some during a tap.
+const SILENCE = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQQAAACAgICA";
+const spoke = () => {
+  if (phoneNow.state === "speaking") phoneNow.state = "asleep";
+};
+voiceOut.onended = spoke;
+
+/** The answer in the computer's voice, so Mikey sounds the same everywhere; the phone's own if that fails. */
+async function phoneSay(final) {
+  phoneNow.state = "speaking";
+  try {
+    const clip = await wire.say(final);
+    if (phoneNow.state !== "speaking") return; // stopped while it was being made
+    URL.revokeObjectURL(voiceOut.src);
+    voiceOut.src = URL.createObjectURL(clip);
+    await voiceOut.play();
+  } catch {
+    const other = final.spoken && final.spoken_language && final.spoken_language !== "en";
+    const line = new SpeechSynthesisUtterance(other ? final.spoken : readAnswer(final.text).body);
+    line.lang = other && final.spoken_language === "hi" ? "hi-IN" : "en-IN";
+    line.onend = line.onerror = spoke;
+    speechSynthesis.speak(line);
+  }
+}
+
+async function phoneListen() {
+  voiceOut.src = SILENCE;
+  voiceOut.play().catch(() => {});
+  speechSynthesis.speak(new SpeechSynthesisUtterance(""));
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    return notice("Mikey was not allowed to use the microphone. Allow it for this page in the phone's settings.");
+  }
+  const chunks = [];
+  const rec = new MediaRecorder(stream);
+  rec.ondataavailable = (e) => chunks.push(e.data);
+  rec.onstop = () => {
+    for (const track of stream.getTracks()) track.stop();
+    recorder = null;
+    phoneAsk(new Blob(chunks, { type: rec.mimeType }));
+  };
+  recorder = rec;
+  rec.start();
+  phoneNow.state = "listening";
+  setTimeout(() => rec.state === "recording" && rec.stop(), MAX_TALK_MS);
+}
+
+async function phoneAsk(clip) {
+  phoneNow.state = "hearing";
+  const heard = await guarded(() => wire.hear(clip));
+  if (!heard?.text) {
+    phoneNow.state = "asleep";
+    if (heard) notice("Mikey didn’t catch that. Tap Talk and try again.");
+    return;
+  }
+  const turn = { heard: heard.text, said: "", steps: [], answer: null };
+  phoneNow.turns = [...phoneNow.turns.slice(-7), turn];
+  phoneNow.state = "thinking";
+  let final = null;
+  await guarded(async () => {
+    for await (const ev of wire.turn(phoneSession, heard.text, undefined, heard.language)) {
+      if (ev.kind === "action") turn.steps.push({ tool: ev.tool, ok: null });
+      else if (ev.kind === "action_result") {
+        const step = turn.steps.findLast((s) => s.tool === ev.tool && s.ok === null);
+        if (step) step.ok = ev.ok;
+      } else if (ev.kind === "approval_request") pollApprovals();
+      else if (ev.kind === "error") turn.said = ev.message;
+      else if (ev.kind === "final") final = ev;
+    }
+  });
+  if (!final) {
+    phoneNow.state = "asleep";
+    return;
+  }
+  turn.said = final.text;
+  turn.answer = final;
+  phoneSay(final);
+}
+
 async function pressVoice() {
   const [what] = PRESS[$("voice").dataset.state] ?? [];
-  if (what) await guarded(() => wire.press(what));
+  if (!what) return;
+  if (HERE) return void (await guarded(() => wire.press(what)));
+  if (what === "talk") phoneListen();
+  else if (what === "done") recorder?.stop();
+  else {
+    voiceOut.pause();
+    speechSynthesis.cancel();
+    phoneNow.state = "asleep";
+  }
 }
 $("voice-press").addEventListener("click", pressVoice);
+$("voice-press").querySelector("kbd").hidden = !HERE; // no Space bar on a phone
 addEventListener("keydown", (e) => {
   if (e.key !== " " || e.repeat || $("voice").hidden) return;
   if (e.target.closest("a, button, input, textarea, summary")) return; // it has its own use there
@@ -633,7 +730,8 @@ async function followVoice() {
     // A tab in the background goes on hearing, but only looks when there is something new.
     const listening = mine && hearing.on;
     const away = document.hidden && listening;
-    const now = document.hidden && !listening ? null
+    const now = !HERE ? phoneNow
+      : document.hidden && !listening ? null
       : await guarded(() => wire.voice(listening ? hearing.state : "off", away ? $("voice").dataset.state : ""));
     if (now) {
       hearing.follow(mine ? now.state : "off", now.turns.at(-1)?.said);

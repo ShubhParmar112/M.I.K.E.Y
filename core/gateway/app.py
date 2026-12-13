@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -40,7 +40,7 @@ from core.gateway.auth import (
 from core.gateway.devices import DeviceRegistry
 from core.gateway.push import Push
 from core.cost.governor import CostGovernor
-from core.events.schema import Event, EventType, Provenance
+from core.events.schema import Event, EventType, Provenance, Tier
 from core.events.store import EventStore
 from core.executor_client import ExecutorClient
 from core.ingest.files import FileIngestor
@@ -70,7 +70,7 @@ WEB_DIR = Path(__file__).resolve().parents[2] / "apps" / "web"
 WEB_HEADERS = {
     "Content-Security-Policy": (
         "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
-        "connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; "
+        "connect-src 'self'; manifest-src 'self'; media-src 'self' blob: data:; base-uri 'none'; form-action 'none'; "
         "frame-ancestors 'none'"
     ),
     "Referrer-Policy": "no-referrer",
@@ -249,6 +249,18 @@ class VoiceState(BaseModel):
     tool: str | None = Field(default=None, max_length=200)  # a step that is starting
     ok: bool | None = None  # how the last step went
     answer: dict[str, Any] | None = None  # what to know before believing it
+
+
+class SayRequest(BaseModel):
+    """A finished answer, as the `final` event carried it, to be spoken."""
+
+    text: str = Field(min_length=1, max_length=8000)
+    spoken: str | None = Field(default=None, max_length=8000)
+    spoken_language: str = Field(default="", max_length=8)
+    tier: str = "T1"
+
+
+MAX_RECORDING_BYTES = 10 * 2**20  # a minute of phone audio is well under 1 MB
 
 
 class VoiceLevel(BaseModel):
@@ -748,6 +760,62 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
             return {"ok": False}
         voice_words.append(body.text)
         return {"ok": True}
+
+    phone_ears: dict[str, Any] = {}  # Whisper and the voice, loaded when a phone first needs them
+
+    @app.post("/v1/voice/hear")
+    async def hear_recording(request: Request) -> dict[str, str]:
+        """What a phone recorded, as text, worked out on this computer: the phone's own
+        recognition would send the sound to Apple or Google."""
+        from core.voice import listen
+        from core.voice.language import heard_language
+
+        data = await request.body()
+        if not data:
+            raise HTTPException(422, "no recording")
+        if len(data) > MAX_RECORDING_BYTES:
+            raise HTTPException(413, "recording too long")
+        if "t" not in phone_ears:
+            phone_ears["t"] = listen.WhisperTranscriber(
+                config.stt_model, language=config.stt_language, written=config.written_language
+            )
+        try:
+            heard = await asyncio.to_thread(listen.transcribe_recording, phone_ears["t"], data)
+        except listen.MicrophoneUnavailable as exc:
+            raise HTTPException(503, str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001 — a clip the decoder cannot read
+            raise HTTPException(422, "could not read that recording") from exc
+        language = heard_language(heard.language, heard.confidence, written=config.written_language)
+        return {"text": heard.text, "language": language}
+
+    @app.post("/v1/voice/say")
+    def voice_say(body: SayRequest) -> Response:
+        """The answer in this computer's voice, so MIKEY sounds the same on the phone.
+        The same steps `mikey jarvis` takes: which language to say, then speakable text."""
+        from core.voice.language import choose_spoken
+        from core.voice.synth import make_synth
+        from core.voice.text import speakable
+
+        if "s" not in phone_ears:
+            phone_ears["s"] = make_synth(config.voice_synth, config.voice_name)
+        synth = phone_ears["s"]
+        if synth is None:
+            raise HTTPException(503, "voice is off on this computer")
+        private = body.tier == "T0"
+        language = body.spoken_language or config.written_language
+        choice = choose_spoken(
+            written=body.text, spoken=body.spoken, language=language,
+            written_language=config.written_language,
+            can_speak=synth.speaks(language, private=private), private=private,
+        )
+        audio = synth.render(
+            speakable(choice.text, language=choice.language),
+            Tier.T0 if private else Tier.T1, choice.language,
+        )
+        if audio is None:
+            raise HTTPException(503, "no voice could say this")
+        # The neural voice sends MP3, Windows' own a WAV.
+        return Response(audio, media_type="audio/wav" if audio[:4] == b"RIFF" else "audio/mpeg")
 
     @app.post("/v1/voice/press")
     async def voice_press(body: VoicePress) -> dict[str, bool]:

@@ -17,7 +17,7 @@ async function call(path, options = {}) {
   if (!token) throw new Unpaired();
   const resp = await fetch(path, {
     ...options,
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...options.headers },
   });
   if (resp.status === 401) {
     // Another tab may have paired again while this request was on its way.
@@ -50,6 +50,15 @@ export const forget = (id) => json("/v1/memory/forget", post({ event_id: id }));
 export const entities = () => json("/v1/graph?limit=30").then((r) => r.entities);
 export const related = (name) => json(`/v1/graph?entity=${enc(name)}`);
 export const turns = () => json("/v1/traces?limit=30").then((r) => r.turns);
+/** A phone recording as text, worked out on the computer: { text, language }. */
+export const hear = (clip) => json("/v1/voice/hear", { method: "POST", body: clip, headers: { "Content-Type": clip.type || "application/octet-stream" } });
+/** A finished answer spoken in the computer's own voice, as an audio Blob. */
+export async function say(final) {
+  const { text, spoken, spoken_language, tier } = final;
+  const resp = await call("/v1/voice/say", post({ text, spoken, spoken_language, tier }));
+  if (!resp.ok) throw new Error(`The gateway answered ${resp.status}.`);
+  return resp.blob();
+}
 export const pushKey = () => json("/v1/push/key").then((r) => r.key);
 export const subscribe = (sub) => json("/v1/push/subscriptions", post(sub));
 export const trace = (id) => json(`/v1/traces/${enc(id)}`).then((r) => r.spans);
@@ -63,8 +72,8 @@ export async function decide(id, approved, scope) {
 }
 
 /** Yield each event of one turn. Aborting the signal cancels the turn on the server. */
-export async function* turn(session, input, signal) {
-  const resp = await call("/v1/turns", { ...post({ session_id: session, input }), signal });
+export async function* turn(session, input, signal, spoken_language = "") {
+  const resp = await call("/v1/turns", { ...post({ session_id: session, input, spoken_language }), signal });
   if (!resp.ok) throw new Error(`The gateway answered ${resp.status}.`);
   const reader = resp.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = "";

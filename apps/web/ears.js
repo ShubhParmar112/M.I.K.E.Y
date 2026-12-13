@@ -15,14 +15,15 @@ const STOP = /\b(stop|wait|enough|quiet|cancel|shut up|never ?mind|mikey|mickey)
 export const LISTENER = navigator.userAgent.includes("Edg/") ? "Microsoft" : "Google";
 const PAUSE_MS = 4000; // after this long, what is said is a new sentence on screen
 
+// A microphone belongs to the computer the session runs on; a phone hears for itself.
+export const HERE = ["127.0.0.1", "localhost"].includes(location.hostname);
+
 const words = (text) => text.toLowerCase().match(/[\p{L}\p{N}']+/gu) ?? [];
 
 /** `heard(text)`: a finished piece of speech. `live(text)`: what it sounds like so far.
  *  `stop()`: somebody talked over the answer to end it. `trouble(why)`: it gave up. */
 export function ears({ heard, live, stop, trouble }) {
-  // A microphone belongs to the computer the session runs on, not to a phone looking at it.
-  const here = ["127.0.0.1", "localhost"].includes(location.hostname);
-  const able = Boolean(Recognition) && here;
+  const able = Boolean(Recognition) && HERE;
   let on = able && localStorage.getItem(KEY) !== "off";
   let rec = null;
   let state = "off";

@@ -333,6 +333,17 @@ or API key is involved: the gateway signs with a key it made itself
 iPhone never receives anything, set `MIKEY_PUSH_SUBJECT` to a real `mailto:`
 address; Apple can refuse the placeholder.
 
+**Voice on the phone.** Over the Tailscale address, the Voice tab uses the phone's
+own microphone and speaker: tap Talk, speak, tap Done, and the answer is spoken on
+the phone. The recording is turned into text on this computer, by the same Whisper
+model `mikey jarvis` uses, so your voice goes to neither Apple nor Google. The answer
+is spoken in the same voice the computer uses (`MIKEY_VOICE_SYNTH`), made on the
+computer and played on the phone; only if that fails does the phone use its own. The
+first question after MIKEY starts takes about ten seconds while that model loads,
+then a few seconds each. The gateway loads its own copy of the model, so with
+`mikey jarvis` running too, two copies are in memory. Opened on this computer, the
+Voice tab still follows the `mikey jarvis` session as before.
+
 What it does not do: work while this computer is off, or finish a reply after the
 page is closed. A reply cut off that way is stopped and says so.
 
