@@ -191,6 +191,24 @@ def test_a_game_is_seen_as_a_picture_and_played_without_asking(phone: Phone, tmp
         it.judged({"action": "tap", "x": 5000, "y": 1})
 
 
+def test_a_game_takes_several_moves_at_once_at_the_pictures_scale(
+    phone: Phone, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _game(phone, monkeypatch)
+    monkeypatch.setattr(Android, "_photo", lambda self: b"\xff\xd8 small")  # 648 wide, of 1080
+    it = Android(tmp_path)
+    assert "648 wide, 1440 tall" in it.do({"action": "look"})
+    moves = [{"x": 60, "y": n, "to_x": 120, "to_y": n} for n in (300, 600, 900, 1200)]
+    it.do(it.judged({"action": "drag", "moves": moves}))
+    assert [c for c in phone.commands if "swipe" in c] == [
+        f"input swipe 100 {y} 200 {y} 250" for y in (500, 1000, 1500)  # and no fourth
+    ]
+    _game(phone, monkeypatch, "com.chat.custom", "false")
+    it.look()
+    with pytest.raises(PhoneError, match="only for games"):
+        it.judged({"action": "drag", "moves": moves})
+
+
 @pytest.mark.parametrize(("app", "game"), [("com.chat.custom", "false"), ("com.mybank.game", "true")])
 def test_a_nameless_point_asks_outside_games_and_in_money_apps(
     phone: Phone, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, app: str, game: str

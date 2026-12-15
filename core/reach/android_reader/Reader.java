@@ -1,11 +1,14 @@
 import android.app.UiAutomation;
 import android.content.pm.ApplicationInfo;
+import android.graphics.Bitmap;
+import android.util.Base64;
 import android.view.accessibility.AccessibilityNodeInfo;
 
 import com.android.uiautomator.core.AccessibilityNodeInfoDumper;
 import com.android.uiautomator.core.UiAutomationShellWrapper;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStreamReader;
 import java.lang.reflect.Method;
@@ -21,7 +24,41 @@ import java.util.concurrent.TimeoutException;
  */
 public final class Reader {
     static final String END = "--mikey-end--";
+    private static final int WIDE = 648;
+    /** Of the 7200 points compared: an idle board changed up to 100, a swap 400 to 800. */
+    private static final int TWINKLE = 130;
     private static volatile long asked = System.currentTimeMillis();
+
+    /** The screen, small enough to send quickly, once it has stopped moving: a game's falling
+     *  tiles are over, though something may always twinkle. Moving for good, it is taken anyway. */
+    private static String picture(UiAutomation ui) throws Exception {
+        long ends = System.currentTimeMillis() + 4_500;
+        int[] before = null;
+        for (int still = 0; ; ) {
+            Bitmap shot = ui.takeScreenshot();
+            if (shot == null) return "";
+            Bitmap plain = shot.copy(Bitmap.Config.ARGB_8888, false);
+            int[] now = new int[60 * 120];
+            Bitmap.createScaledBitmap(plain, 60, 120, true).getPixels(now, 0, 60, 0, 0, 60, 120);
+            int moved = 0;
+            for (int i = 0; before != null && i < now.length; i++) {
+                int d = 0;
+                for (int s = 0; s <= 16; s += 8) d += Math.abs((now[i] >> s & 255) - (before[i] >> s & 255));
+                if (d > 60) moved++;
+            }
+            still = before != null && moved < TWINKLE ? still + 1 : 0;
+            before = now;
+            if (still >= 3 || System.currentTimeMillis() > ends) {
+                int wide = Math.min(WIDE, plain.getWidth());
+                Bitmap small = Bitmap.createScaledBitmap(
+                    plain, wide, plain.getHeight() * wide / plain.getWidth(), true);
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                small.compress(Bitmap.CompressFormat.JPEG, 85, out);
+                return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
+            }
+            Thread.sleep(200);
+        }
+    }
 
     /** Whether Android has this app down as a game. */
     private static boolean isGame(String name) {
@@ -51,8 +88,14 @@ public final class Reader {
         UiAutomation ui = shell.getUiAutomation();
         File file = new File("/data/local/tmp/mikey-screen.xml");
         BufferedReader in = new BufferedReader(new InputStreamReader(System.in));
-        while (in.readLine() != null) {
+        for (String line; (line = in.readLine()) != null; ) {
             asked = System.currentTimeMillis();
+            if (line.equals("picture")) {
+                try { System.out.print(picture(ui)); } catch (Exception e) { /* no picture */ }
+                System.out.println("\n" + END);
+                System.out.flush();
+                continue;
+            }
             file.delete();
             try {
                 // A playing video never goes quiet; what is there is read anyway.

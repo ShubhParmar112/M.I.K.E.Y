@@ -726,7 +726,9 @@ class Orchestrator:
                         # What it said is kept, or he goes back to read it again and again.
                         # Its numbers are not: they belong to buttons that are gone.
                         old = messages[phone_screen]
-                        said = old.text.replace("On the Android phone now", "An earlier screen")
+                        said = old.text.partition("\n(a picture of it is attached")[0].replace(
+                            "On the Android phone now", "An earlier screen"
+                        )
                         messages[phone_screen] = replace(
                             old, text=re.sub(r"^\[\d+\] ", "- ", said, flags=re.M)[:OLD_SCREEN_CHARS],
                             picture=b"",

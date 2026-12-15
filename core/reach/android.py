@@ -18,6 +18,7 @@ shortcut: button names are recognised in English; add others if the phone's lang
 
 from __future__ import annotations
 
+import base64
 import os
 import queue
 import re
@@ -33,6 +34,7 @@ from typing import Any
 
 PORT = 5555
 MAX_SCREEN = 5_000
+PICTURE_WIDE = 648  # as Reader.java sends it
 MAX_TEXT = 2_000
 #: Longer than a search anybody means: it could be carrying text out in an address.
 MAX_SEARCH = 200
@@ -187,6 +189,16 @@ def is_final(item: Item | None, app: str) -> bool:
     return not said or bool(_FINAL_FIRST.match(said) or (len(said.split()) <= 4 and _FINAL_ANY.search(said)))
 
 
+#: Said with each picture of a game. Without it he looked twice after every move.
+_PLAYING = (
+    "\n(taken after everything stopped moving, so play from it: no need to look again. If it is a "
+    "board of tiles to swap, answer with `drag` and 2 or 3 swaps in `moves`, the top one first; "
+    "one that no longer fits just slides back.)"
+)
+#: Swaps in one go. More than this and the last ones are about a board long gone.
+MAX_MOVES = 3
+
+
 class _Reader:
     """The phone's screen reader, kept running for as long as it is being used."""
 
@@ -214,11 +226,11 @@ class _Reader:
             self._said.put(line.decode("utf-8", "replace"))
         self._said.put(None)
 
-    def read(self, seconds: float = 20) -> str | None:
-        """The screen, or None when the reader has stopped."""
+    def read(self, ask: str = "look", seconds: float = 20) -> str | None:
+        """The screen as text or as a `picture`, or None when the reader has stopped."""
         assert self._run.stdin is not None
         try:
-            self._run.stdin.write(b"look\n")
+            self._run.stdin.write(f"{ask}\n".encode())
             self._run.stdin.flush()
             lines: list[str] = []
             ends = time.monotonic() + seconds
@@ -241,6 +253,7 @@ class Android:
         self._seen: Screen | None = None
         self._using = ""
         self._reader: _Reader | None = None
+        self._zoom = 1.0  # how much bigger the screen is than its picture
         self.picture = b""  # what the last action showed, when there was nothing to read
 
     # --- the connection ------------------------------------------------------
@@ -346,7 +359,9 @@ class Android:
         raise AssertionError("unreachable")
 
     def _photo(self) -> bytes:
-        """The screen as a PNG. Apps that forbid it, like most banks, come out black."""
+        """The screen once it is still. Apps that forbid it, like most banks, come out black."""
+        if self._reader is not None and (said := self._reader.read("picture")) and said.strip():
+            return base64.b64decode(said.strip())
         self._using = self._using or self.serial()
         done = subprocess.run(
             [find_adb() or "adb", "-s", self._using, "exec-out", "screencap", "-p"],
@@ -361,16 +376,21 @@ class Android:
         if not self.picture:
             return screen.text()
         wide, tall = screen.size
-        return f"{screen.text()}\n(a picture of it is attached: {wide} wide, {tall} tall, 0,0 at the top left)"
+        self._zoom = max(1.0, wide / PICTURE_WIDE) if self.picture.startswith(b"\xff\xd8") else 1.0
+        wide, tall = round(wide / self._zoom), round(tall / self._zoom)
+        return (
+            f"{screen.text()}\n(a picture of it is attached: {wide} wide, {tall} tall, 0,0 at the top left)"
+            + (_PLAYING if screen.game else "")
+        )
 
-    @staticmethod
-    def _point(args: dict[str, Any], screen: Screen, x: str = "x", y: str = "y") -> tuple[int, int]:
+    def _point(self, args: dict[str, Any], screen: Screen, x: str = "x", y: str = "y") -> tuple[int, int]:
+        """A point in the picture, as a point on the phone."""
         try:
-            across, down = int(args[x]), int(args[y])
+            across, down = round(int(args[x]) * self._zoom), round(int(args[y]) * self._zoom)
         except (KeyError, TypeError, ValueError):
             raise PhoneError(f"that needs '{x}' and '{y}', a point in the picture") from None
         if not (0 <= across < screen.size[0] and 0 <= down < screen.size[1]):
-            raise PhoneError(f"{across},{down} is outside the screen")
+            raise PhoneError(f"{args[x]},{args[y]} is outside the picture")
         return across, down
 
     def _at(self, screen: Screen, point: tuple[int, int]) -> Item | None:
@@ -392,6 +412,8 @@ class Android:
         plain: dict[str, Any] = {k: args[k] for k in (
             "on", "x", "y", "to_x", "to_y", "target", "text", "replace", "direction",
         ) if k in args}
+        if action == "drag" and args.get("moves"):
+            return {"action": "drag", "moves": self._moves(args["moves"], self._seen or self.look())}
         if action not in ("tap", "hold", "drag", "enter", "send", "swipe", "type"):
             return {"action": action, **plain}
         screen = self._seen or self.look()
@@ -434,6 +456,8 @@ class Android:
             return self._shown(see=action == "see")
         if action == "open":
             did = self._open(str(args.get("target", "")).strip())
+        elif action == "drag" and args.get("moves"):
+            did = self._play(args["moves"])
         elif action == "drag" or (action in ("tap", "hold") and args.get("on") is None):
             did = self._touch(action, args)
         elif action in ("tap", "hold", "type"):
@@ -450,8 +474,7 @@ class Android:
             did = f"pressed {action}"
         else:
             raise PhoneError(f"unknown action '{action}'; use one of {', '.join(ACTIONS[:-1])}")
-        # Then the reader waits for it to settle, which it cannot tell of a game's own drawing.
-        time.sleep(3 if self._seen and self._seen.game else 2 if action == "open" else 0.5)
+        time.sleep(2 if action == "open" else 0.5)  # then the reader waits for it to settle
         return f"{did}.\n\n{self._shown()}"
 
     def _wake(self) -> None:
@@ -537,6 +560,28 @@ class Android:
             self._shell(f"input text {shlex.quote(part.replace(' ', '%s'))}")
         return f"typed it into {what}"
 
+    def _moves(self, moves: Any, screen: Screen) -> list[dict[str, int]]:
+        """Several drags in one go, which only a game may have: nothing there needs asking."""
+        if not screen.game or _MONEY.search(screen.app.replace(".", " ")):
+            raise PhoneError("several moves at once are only for games; do one drag at a time")
+        plain = []
+        for move in moves[:MAX_MOVES] if isinstance(moves, list) else []:
+            if not isinstance(move, dict) or self._at(screen, self._point(move, screen)):
+                raise PhoneError("each of 'moves' needs x, y, to_x and to_y on the game's board")
+            self._point(move, screen, "to_x", "to_y")
+            plain.append({k: int(move[k]) for k in ("x", "y", "to_x", "to_y")})
+        if not plain:
+            raise PhoneError("'moves' is a list of drags, each with x, y, to_x and to_y")
+        return plain
+
+    def _play(self, moves: list[dict[str, int]]) -> str:
+        did = []
+        for n, move in enumerate(moves):
+            if n:
+                self._photo()  # returns once the board is still
+            did.append(self._touch("drag", move))
+        return "; then ".join(did)
+
     def _touch(self, action: str, args: dict[str, Any]) -> str:
         """Press or drag at a point, for screens whose parts have no names."""
         if self._seen is None:
@@ -546,9 +591,9 @@ class Android:
         if action == "drag":
             to_x, to_y = self._point(args, self._seen, "to_x", "to_y")
             self._shell(f"input swipe {x} {y} {to_x} {to_y} 250")
-            return f"dragged {x},{y} to {to_x},{to_y}"
+            return f"dragged {args['x']},{args['y']} to {args['to_x']},{args['to_y']}"
         self._shell(f"input swipe {x} {y} {x} {y} {900 if action == 'hold' else 60}")
-        return f"pressed {x},{y}"
+        return f"pressed {args['x']},{args['y']}"
 
     def _swipe(self, direction: str) -> str:
         wide, tall = (self._seen or self.look()).size

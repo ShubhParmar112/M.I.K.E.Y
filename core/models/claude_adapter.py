@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -74,6 +75,8 @@ class ClaudeAdapter:
         # what it meant: take it, and drop the answer written after the refusal.
         offered = {t["name"] for t in tools}
         native = [ToolCall(ulid(), n, a) for n, a in answer.get("native_calls", []) if n in offered]
+        # Or it writes one out in its own notation, as if that were the answer.
+        native = native or [c for c in _written_calls(text) if c.name in offered]
         if native and not calls:
             calls, text = native, ""
         usage = answer.get("usage") or {}
@@ -101,13 +104,18 @@ class ClaudeAdapter:
             raise ModelUnavailable(self.name, "Claude Code is not installed")
         allowed = "WebSearch" if search else ""
         if picture:  # only this input format takes one
+            # Where it was shown, not at the top: there he took it for missing.
+            before, _, after = prompt.partition(_PICTURE)
             prompt = json.dumps({"type": "user", "message": {"role": "user", "content": [
+                {"type": "text", "text": before},
                 {"type": "image", "source": {
-                    "type": "base64", "media_type": "image/png",
+                    "type": "base64",
+                    "media_type": "image/jpeg" if picture.startswith(b"\xff\xd8") else "image/png",
                     "data": base64.b64encode(picture).decode(),
                 }},
-                {"type": "text", "text": prompt},
+                {"type": "text", "text": after},
             ]}}) + "\n"
+            allowed = ""
         # An empty folder: no project files or CLAUDE.md around it to pick up.
         with tempfile.TemporaryDirectory(prefix="mikey-claude-") as empty:
             # In a file because Windows cuts a command line off at 32k characters.
@@ -118,7 +126,8 @@ class ClaudeAdapter:
                     [exe, "-p", "--safe-mode", "--model", self.model, "--effort", "low",
                      "--tools", allowed, *(["--allowedTools", allowed] if allowed else []),
                      "--strict-mcp-config", "--no-session-persistence",
-                     *(["--input-format", "stream-json"] if picture else []),
+                     # One turn: after a refused native call, taken below, it would answer again.
+                     *(["--input-format", "stream-json", "--max-turns", "1"] if picture else []),
                      "--output-format", "stream-json", "--verbose",
                      "--system-prompt-file", str(prompt_file)],
                     input=prompt.encode("utf-8"), capture_output=True, cwd=empty,
@@ -133,7 +142,7 @@ class ClaudeAdapter:
         answer = _read_stream(done.stdout.decode("utf-8", "replace")) or {
             "is_error": True, "result": done.stderr.decode("utf-8", "replace")
         }
-        if answer.get("is_error") or done.returncode:
+        if (answer.get("is_error") or done.returncode) and not answer.get("native_calls"):
             # Always a reason to fall back: offline, signed out and "limit reached"
             # are all things the local model survives.
             why = " ".join(str(answer.get("result") or "no reason given").split())[:200]
@@ -162,8 +171,17 @@ def _read_stream(out: str) -> dict[str, Any] | None:
     return answer
 
 
+#: Marks where in the conversation the latest picture goes.
+_PICTURE = "\0picture\0"
+
+
 def _transcript(messages: list[ChatMessage]) -> str:
     """The conversation as one prompt, since each call starts from nothing."""
+    latest = max((n for n, m in enumerate(messages) if m.picture), default=-1)
+    messages = [
+        replace(m, text=m.text.replace("\0", "") + (f"\n{_PICTURE}" if n == latest else ""))
+        for n, m in enumerate(messages)
+    ]
     if len(messages) == 1:
         return messages[0].text
     parts = []
@@ -177,6 +195,20 @@ def _transcript(messages: list[ChatMessage]) -> str:
             who = "you" if m.role == "assistant" else "person"
             parts.append(f"<{who}>\n{m.text}\n</{who}>")
     return "\n".join(parts) + "\n\nContinue as yourself. Write only your next reply, untagged."
+
+
+def _written_calls(text: str) -> list[ToolCall]:
+    """Calls written as `<invoke name="x"><parameter name="y">z</parameter></invoke>`."""
+    calls = []
+    for name, inside in re.findall(r'<invoke name="([\w-]+)">(.*?)(?=</invoke>|<invoke |\Z)', text, re.S):
+        args: dict[str, Any] = {}
+        for key, value in re.findall(r'<parameter name="([\w-]+)">(.*?)</parameter>', inside, re.S):
+            try:
+                args[key] = json.loads(value)
+            except ValueError:
+                args[key] = value
+        calls.append(ToolCall(ulid(), name, args))
+    return calls
 
 
 def _tool_calls(text: str) -> list[ToolCall]:

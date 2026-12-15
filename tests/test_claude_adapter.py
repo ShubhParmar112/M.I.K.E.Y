@@ -79,12 +79,32 @@ async def test_a_native_call_to_our_tool_is_taken_as_meant(claude: dict[str, Any
     assert resp.text == ""
 
 
+async def test_a_native_call_that_used_up_the_turn_is_not_a_failure(claude: dict[str, Any]) -> None:
+    claude["before"] = [{"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "fs_read", "input": {"path": "a.txt"}},
+    ]}}]
+    claude["answer"] = {"subtype": "error_max_turns", "is_error": True}
+    resp = await ClaudeAdapter().complete("s", [ChatMessage("user", "go", picture=b"\x89PNG")], [TOOL])
+    assert [c.arguments for c in resp.tool_calls] == [{"path": "a.txt"}]
+
+
+async def test_a_call_written_out_as_text_is_taken_as_meant(claude: dict[str, Any]) -> None:
+    claude["answer"]["result"] = (
+        'I\'ll read it.\n<invoke name="fs_read">\n<parameter name="path">a.txt</parameter>\n'
+        '<parameter name="part">2</parameter>\n</invoke>\n<invoke name="Bash"><parameter name="x">ls</parameter></invoke>'
+    )
+    resp = await ClaudeAdapter().complete("s", [ChatMessage("user", "read it")], [TOOL])
+    assert [(c.name, c.arguments) for c in resp.tool_calls] == [("fs_read", {"path": "a.txt", "part": 2})]
+    assert resp.text == ""
+
+
 async def test_the_latest_picture_is_shown_to_it(claude: dict[str, Any]) -> None:
     await ClaudeAdapter().complete("s", [
         ChatMessage("user", "play"), ChatMessage("tool_result", "the board", picture=b"\x89PNG"),
     ], [TOOL])
-    picture, words = json.loads(claude["prompt"])["message"]["content"]
-    assert picture["source"]["data"] == "iVBORw==" and "the board" in words["text"]
+    before, picture, after = json.loads(claude["prompt"])["message"]["content"]
+    assert picture["source"]["data"] == "iVBORw=="
+    assert before["text"].endswith("<tool_result>\nthe board\n") and after["text"].startswith("\n</tool_result>")
     assert claude["argv"][claude["argv"].index("--input-format") + 1] == "stream-json"
 
 
