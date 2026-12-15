@@ -10,8 +10,9 @@ Android takes five seconds to start its screen reader, so one is kept running: o
 (android_reader/), because the usual one, uiautomator2, opens a port without a password to
 everyone on the same network.
 
-shortcut: text only, so games and other apps that draw their own screen cannot be used;
-upgrade when a model that sees pictures is wired in.
+A screen with nothing to read, such as a game's, comes with a picture instead, and is used
+by tapping and dragging at points in it. A picture has no button names to judge by, so a
+point that names nothing is asked about, except in what Android itself has down as a game.
 shortcut: button names are recognised in English; add others if the phone's language changes.
 """
 
@@ -36,7 +37,7 @@ MAX_TEXT = 2_000
 #: Longer than a search anybody means: it could be carrying text out in an address.
 MAX_SEARCH = 200
 
-ACTIONS = ("look", "open", "tap", "hold", "type", "swipe", "back", "home", "enter", "notifications", "send")
+ACTIONS = ("look", "see", "open", "tap", "hold", "drag", "type", "swipe", "back", "home", "enter", "notifications", "send")
 #: The window in front. Quick, so it can be checked before every press.
 _FRONT = "dumpsys window | grep mCurrentFocus; true"
 _KEYS = {"back": 4, "home": 3, "enter": 66}
@@ -93,6 +94,7 @@ class Screen:
     items: tuple[Item, ...]
     size: tuple[int, int]
     window: str = ""  # Android's own name for the window in front
+    game: bool = False
 
     @property
     def field(self) -> Item | None:
@@ -103,7 +105,7 @@ class Screen:
         shown = "\n".join(self.lines)
         if len(shown) > MAX_SCREEN:
             shown = shown[:MAX_SCREEN] + "\n(more below: swipe up)"
-        return f"On the Android phone now ({self.app}):\n{shown or '(nothing readable; it may be drawing its own screen)'}"
+        return f"On the Android phone now ({self.app}):\n{shown or '(nothing to read: it draws its own screen)'}"
 
 
 def find_adb() -> str | None:
@@ -112,6 +114,10 @@ def find_adb() -> str | None:
         return found
     sdk = Path(os.environ.get("LOCALAPPDATA", "")) / "Android/Sdk/platform-tools/adb.exe"
     return str(sdk) if sdk.is_file() else None
+
+
+def _front(said: str) -> str:
+    return " ".join(re.findall(r"mCurrentFocus=.*\S", said))
 
 
 def read_screen(xml: str) -> Screen:
@@ -165,7 +171,8 @@ def read_screen(xml: str) -> Screen:
     size = [int(n) for n in re.findall(r"\d+", (first.get("bounds") if first is not None else "") or "")]
     return Screen(
         (first.get("package") if first is not None else "") or "unknown", tuple(lines), tuple(items),
-        (size[2], size[3]) if len(size) == 4 else (1080, 2400), xml[end + 12:].strip(),
+        (size[2], size[3]) if len(size) == 4 else (1080, 2400), _front(xml[end + 12:]),
+        "game=true" in xml[end + 12:],
     )
 
 
@@ -234,6 +241,7 @@ class Android:
         self._seen: Screen | None = None
         self._using = ""
         self._reader: _Reader | None = None
+        self.picture = b""  # what the last action showed, when there was nothing to read
 
     # --- the connection ------------------------------------------------------
 
@@ -337,6 +345,39 @@ class Android:
                 time.sleep(1)
         raise AssertionError("unreachable")
 
+    def _photo(self) -> bytes:
+        """The screen as a PNG. Apps that forbid it, like most banks, come out black."""
+        self._using = self._using or self.serial()
+        done = subprocess.run(
+            [find_adb() or "adb", "-s", self._using, "exec-out", "screencap", "-p"],
+            capture_output=True, timeout=30, stdin=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return done.stdout if done.stdout.startswith(b"\x89PNG") else b""
+
+    def _shown(self, see: bool = False) -> str:
+        screen = self.look()
+        self.picture = self._photo() if see or not screen.lines else b""
+        if not self.picture:
+            return screen.text()
+        wide, tall = screen.size
+        return f"{screen.text()}\n(a picture of it is attached: {wide} wide, {tall} tall, 0,0 at the top left)"
+
+    @staticmethod
+    def _point(args: dict[str, Any], screen: Screen, x: str = "x", y: str = "y") -> tuple[int, int]:
+        try:
+            across, down = int(args[x]), int(args[y])
+        except (KeyError, TypeError, ValueError):
+            raise PhoneError(f"that needs '{x}' and '{y}', a point in the picture") from None
+        if not (0 <= across < screen.size[0] and 0 <= down < screen.size[1]):
+            raise PhoneError(f"{across},{down} is outside the screen")
+        return across, down
+
+    def _at(self, screen: Screen, point: tuple[int, int]) -> Item | None:
+        """What is named at a point: the smallest thing around it."""
+        around = [i for i in screen.items if i.box[0] <= point[0] < i.box[2] and i.box[1] <= point[1] < i.box[3]]
+        return min(around, key=lambda i: (i.box[2] - i.box[0]) * (i.box[3] - i.box[1]), default=None)
+
     def _item(self, screen: Screen, number: Any) -> Item | None:
         try:
             place = int(number)
@@ -348,18 +389,25 @@ class Android:
         """The same request, with what it would really press written in, for the policy
         and for the person asked. Whatever the model claimed about that is replaced."""
         action = str(args.get("action", "")).strip().lower()
-        plain: dict[str, Any] = {k: args[k] for k in ("on", "target", "text", "replace", "direction") if k in args}
-        if action not in ("tap", "hold", "enter", "send", "swipe", "type"):
+        plain: dict[str, Any] = {k: args[k] for k in (
+            "on", "x", "y", "to_x", "to_y", "target", "text", "replace", "direction",
+        ) if k in args}
+        if action not in ("tap", "hold", "drag", "enter", "send", "swipe", "type"):
             return {"action": action, **plain}
         screen = self._seen or self.look()
         how = action
         if action == "send":
-            how = "enter" if args.get("on") is None else "tap"
+            how = "enter" if args.get("on") is None and "x" not in args else "drag" if "to_x" in args else "tap"
         if how == "enter":
             box = screen.field
             search = box is not None and re.search(r"search|url|address", f"{box.name} {box.label}", re.I)
             final = not (search and box is not None and len(box.text) <= MAX_SEARCH) or is_final(box, screen.app)
             pressed = "Enter"
+        elif how == "drag" or (how in ("tap", "hold") and args.get("on") is None):
+            item = self._at(screen, self._point(args, screen))
+            playing = screen.game and item is None and not _MONEY.search(screen.app.replace(".", " "))
+            final = not playing and is_final(item, screen.app)
+            pressed = (item.label or item.name) if item else f"the point {args.get('x')},{args.get('y')}, which has no name"
         elif how in ("tap", "hold"):
             item = self._item(screen, args.get("on"))
             if item is None:
@@ -382,10 +430,12 @@ class Android:
         """Carry out a request that `judged` has been over. Returns what the phone then shows."""
         action = str(args.get("how") or args.get("action", "")).lower()
         self._wake()
-        if action == "look":
-            return self.look().text()
+        if action in ("look", "see"):
+            return self._shown(see=action == "see")
         if action == "open":
             did = self._open(str(args.get("target", "")).strip())
+        elif action == "drag" or (action in ("tap", "hold") and args.get("on") is None):
+            did = self._touch(action, args)
         elif action in ("tap", "hold", "type"):
             did = self._press(action, args)
         elif action == "swipe":
@@ -400,8 +450,9 @@ class Android:
             did = f"pressed {action}"
         else:
             raise PhoneError(f"unknown action '{action}'; use one of {', '.join(ACTIONS[:-1])}")
-        time.sleep(2 if action == "open" else 0.5)  # then the reader waits for it to settle
-        return f"{did}.\n\n{self.look().text()}"
+        # Then the reader waits for it to settle, which it cannot tell of a game's own drawing.
+        time.sleep(3 if self._seen and self._seen.game else 2 if action == "open" else 0.5)
+        return f"{did}.\n\n{self._shown()}"
 
     def _wake(self) -> None:
         state = "dumpsys power | grep mWakefulness=; dumpsys window | grep mDreamingLockscreen; true"
@@ -443,7 +494,7 @@ class Android:
         """Nothing is pressed on a screen other than the one that was judged. Something the
         person agreed to is compared in full; for the rest the window in front is enough."""
         before = self._seen
-        if before is not None and "how" not in args and self._shell(_FRONT).strip() == before.window:
+        if before and before.window and "how" not in args and _front(self._shell(_FRONT)) == before.window:
             return
         now = self.look()
         typed = [i.text for i in now.items if i.field]
@@ -485,6 +536,19 @@ class Android:
         for part in re.split(r"(?<=%)(?=s)", text):
             self._shell(f"input text {shlex.quote(part.replace(' ', '%s'))}")
         return f"typed it into {what}"
+
+    def _touch(self, action: str, args: dict[str, Any]) -> str:
+        """Press or drag at a point, for screens whose parts have no names."""
+        if self._seen is None:
+            raise PhoneError("look first")
+        x, y = self._point(args, self._seen)
+        self._same(args, self._at(self._seen, (x, y)))
+        if action == "drag":
+            to_x, to_y = self._point(args, self._seen, "to_x", "to_y")
+            self._shell(f"input swipe {x} {y} {to_x} {to_y} 250")
+            return f"dragged {x},{y} to {to_x},{to_y}"
+        self._shell(f"input swipe {x} {y} {x} {y} {900 if action == 'hold' else 60}")
+        return f"pressed {x},{y}"
 
     def _swipe(self, direction: str) -> str:
         wide, tall = (self._seen or self.look()).size

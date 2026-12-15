@@ -36,6 +36,7 @@ class ChatMessage:
     text: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
     tool_call_id: str | None = None  # set when role == "tool_result"
+    picture: bytes = b""  # a PNG; only the Claude login looks at it, others get the text
 
 
 @dataclass

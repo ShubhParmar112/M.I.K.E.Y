@@ -363,9 +363,15 @@ from any network.
 Looking, opening, typing and scrolling never ask. Any press that cannot be undone (Send,
 Pay, Delete, Call, Install, a button with no name) asks first and shows what is typed and
 where, and every press in a money app asks. The code decides which presses those are, from
-the button, not the model. Passwords and PINs are yours to type. Limits: the phone has to
-be unlocked; text only, so games, the picture in a photo and most videos are invisible to
-him; he types English letters only; and what is on the screen goes to whichever model is
+the button, not the model. Passwords and PINs are yours to type.
+
+A screen with nothing to read, such as a game's, reaches him as a picture, and he taps and
+drags at points in it ("play level 2 of Candy Crush on my Realme"). He does that without
+asking only in apps Android has down as games; a purchase opens Google's own window, which
+asks. Pictures need the Claude login (`mikey brain`): the local model sees only text.
+
+Limits: the phone has to
+be unlocked; he types English letters only; and what is on the screen goes to whichever model is
 answering, like the computer's `screen` tool.
 
 What it does not do: work while this computer is off, or finish a reply after the

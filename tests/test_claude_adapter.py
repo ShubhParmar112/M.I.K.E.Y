@@ -79,6 +79,15 @@ async def test_a_native_call_to_our_tool_is_taken_as_meant(claude: dict[str, Any
     assert resp.text == ""
 
 
+async def test_the_latest_picture_is_shown_to_it(claude: dict[str, Any]) -> None:
+    await ClaudeAdapter().complete("s", [
+        ChatMessage("user", "play"), ChatMessage("tool_result", "the board", picture=b"\x89PNG"),
+    ], [TOOL])
+    picture, words = json.loads(claude["prompt"])["message"]["content"]
+    assert picture["source"]["data"] == "iVBORw==" and "the board" in words["text"]
+    assert claude["argv"][claude["argv"].index("--input-format") + 1] == "stream-json"
+
+
 async def test_an_answer_from_the_web_is_untrusted(claude: dict[str, Any]) -> None:
     claude["answer"]["modelUsage"] = {"haiku": {"webSearchRequests": 2}}
     resp = await ClaudeAdapter().complete("s", [ChatMessage("user", "news?")], [TOOL])

@@ -47,7 +47,7 @@ from core.voice.language import (
 )
 
 OLD_SCREEN_CHARS = 1_500  # kept of each phone screen once there is a newer one
-PHONE_STEPS = 40  # one tap is one step, so using the Android phone takes more of them
+PHONE_STEPS = 60  # one tap is one step, so using the Android phone takes more of them
 MAX_STEPS = 12  # hard stop against runaway loops (review M8's tiny Gen 1 cousin)
 # How long the previous turn's brain still informs routing. Long enough to cover a
 # pause mid-conversation, short enough that a new sitting starts clean — the CLI
@@ -625,6 +625,7 @@ class Orchestrator:
                     )
                     decision = Decision.ALLOW if approved else Decision.DENY
 
+                picture = b""
                 if decision is Decision.DENY:
                     result_text = (
                         f"DENIED: action '{tc.name}' was not approved ({verdict.reason}). "
@@ -669,6 +670,7 @@ class Orchestrator:
                         result = ExecResult(False, f"executor failure: {exc}", False)
                     ok = result.ok
                     result_text = result.output
+                    picture = result.picture
                     if result.private and tier is not Tier.T0:
                         tier = Tier.T0
                         meta = replace(meta, tier=tier)
@@ -716,6 +718,7 @@ class Orchestrator:
                             self._part_chars + 1_000 if tc.name == "fs_read" else TOOL_RESULT_BUDGET_CHARS,
                         ),
                         tool_call_id=tc.id,
+                        picture=picture,
                     )
                 )
                 if tc.name == "android" and "On the Android phone now" in result_text:
@@ -725,7 +728,8 @@ class Orchestrator:
                         old = messages[phone_screen]
                         said = old.text.replace("On the Android phone now", "An earlier screen")
                         messages[phone_screen] = replace(
-                            old, text=re.sub(r"^\[\d+\] ", "- ", said, flags=re.M)[:OLD_SCREEN_CHARS]
+                            old, text=re.sub(r"^\[\d+\] ", "- ", said, flags=re.M)[:OLD_SCREEN_CHARS],
+                            picture=b"",
                         )
                     phone_screen = len(messages) - 1
 
@@ -1236,7 +1240,8 @@ class Orchestrator:
         if name == "android":
             # Tainted: a phone's screen is full of what other people wrote.
             try:
-                return ExecResult(True, self._android.do(args), True)
+                done = self._android.do(args)
+                return ExecResult(True, done, True, picture=self._android.picture)
             except (PhoneError, OSError) as exc:
                 return ExecResult(False, str(exc), True)
 

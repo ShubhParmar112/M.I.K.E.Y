@@ -14,6 +14,7 @@ shortcut: a new process per call costs about two seconds; keep one open with
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -62,7 +63,10 @@ class ClaudeAdapter:
                 json.dumps({k: t[k] for k in ("name", "description", "input_schema")})
                 for t in tools
             )
-        answer = await asyncio.to_thread(self._run, system, _transcript(messages), bool(tools))
+        answer = await asyncio.to_thread(
+            self._run, system, _transcript(messages), bool(tools),
+            next((m.picture for m in reversed(messages) if m.picture), b""),
+        )
         text = str(answer.get("result") or "")
         calls = _tool_calls(text) if tools else []
         # Sometimes it calls one of ours as a native tool, which Claude Code refuses
@@ -91,11 +95,19 @@ class ClaudeAdapter:
             untrusted=searches > 0,
         )
 
-    def _run(self, system: str, prompt: str, search: bool) -> dict[str, Any]:
+    def _run(self, system: str, prompt: str, search: bool, picture: bytes = b"") -> dict[str, Any]:
         exe = shutil.which("claude")
         if exe is None:
             raise ModelUnavailable(self.name, "Claude Code is not installed")
         allowed = "WebSearch" if search else ""
+        if picture:  # only this input format takes one
+            prompt = json.dumps({"type": "user", "message": {"role": "user", "content": [
+                {"type": "image", "source": {
+                    "type": "base64", "media_type": "image/png",
+                    "data": base64.b64encode(picture).decode(),
+                }},
+                {"type": "text", "text": prompt},
+            ]}}) + "\n"
         # An empty folder: no project files or CLAUDE.md around it to pick up.
         with tempfile.TemporaryDirectory(prefix="mikey-claude-") as empty:
             # In a file because Windows cuts a command line off at 32k characters.
@@ -106,6 +118,7 @@ class ClaudeAdapter:
                     [exe, "-p", "--safe-mode", "--model", self.model, "--effort", "low",
                      "--tools", allowed, *(["--allowedTools", allowed] if allowed else []),
                      "--strict-mcp-config", "--no-session-persistence",
+                     *(["--input-format", "stream-json"] if picture else []),
                      "--output-format", "stream-json", "--verbose",
                      "--system-prompt-file", str(prompt_file)],
                     input=prompt.encode("utf-8"), capture_output=True, cwd=empty,

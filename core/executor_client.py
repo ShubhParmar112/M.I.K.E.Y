@@ -26,6 +26,7 @@ class ExecResult:
     output: str
     tainted: bool
     private: bool = False  # carries Tier-0 memories, so the turn must stay on-device
+    picture: bytes = b""  # a PNG to look at, for a model that can
 
 
 class ExecutorClient:

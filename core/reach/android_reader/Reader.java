@@ -1,4 +1,5 @@
 import android.app.UiAutomation;
+import android.content.pm.ApplicationInfo;
 import android.view.accessibility.AccessibilityNodeInfo;
 
 import com.android.uiautomator.core.AccessibilityNodeInfoDumper;
@@ -7,6 +8,7 @@ import com.android.uiautomator.core.UiAutomationShellWrapper;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.InputStreamReader;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.util.concurrent.TimeoutException;
 
@@ -20,6 +22,20 @@ import java.util.concurrent.TimeoutException;
 public final class Reader {
     static final String END = "--mikey-end--";
     private static volatile long asked = System.currentTimeMillis();
+
+    /** Whether Android has this app down as a game. */
+    private static boolean isGame(String name) {
+        try {
+            Object packages = Class.forName("android.app.AppGlobals").getMethod("getPackageManager").invoke(null);
+            for (Method m : Class.forName("android.content.pm.IPackageManager").getMethods()) {
+                if (!m.getName().equals("getApplicationInfo")) continue;
+                boolean wide = m.getParameterTypes()[1] == long.class; // since Android 13
+                Object info = wide ? m.invoke(packages, name, 0L, 0) : m.invoke(packages, name, 0, 0);
+                return info != null && ((ApplicationInfo) info).category == ApplicationInfo.CATEGORY_GAME;
+            }
+        } catch (Exception e) { /* not known to be one */ }
+        return false;
+    }
 
     public static void main(String[] args) throws Exception {
         Thread idle = new Thread(() -> {
@@ -45,6 +61,7 @@ public final class Reader {
                 if (root != null) {
                     AccessibilityNodeInfoDumper.dumpWindowToFile(root, file, 0, 100_000, 100_000);
                     System.out.write(Files.readAllBytes(file.toPath()));
+                    System.out.print("\ngame=" + isGame(String.valueOf(root.getPackageName())));
                 }
             } catch (Exception e) {
                 System.out.print("ERROR: " + e);

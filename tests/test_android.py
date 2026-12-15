@@ -174,6 +174,37 @@ def test_links_that_run_or_pay_are_refused(phone: Phone, tmp_path: Path, link: s
     assert not any(c.startswith("am start") for c in phone.commands)
 
 
+def _game(phone: Phone, monkeypatch: pytest.MonkeyPatch, app: str = "com.king.candy", game: str = "true") -> None:
+    monkeypatch.setattr(phone, "xml", lambda: f"<hierarchy>{_node(package=app)}</hierarchy>\ngame={game}")
+    monkeypatch.setattr(Android, "_photo", lambda self: b"\x89PNG board")
+
+
+def test_a_game_is_seen_as_a_picture_and_played_without_asking(phone: Phone, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _game(phone, monkeypatch)
+    it = Android(tmp_path)
+    assert "picture" in it.do(it.judged({"action": "look"})) and it.picture
+    move = it.judged({"action": "drag", "x": 100, "y": 900, "to_x": 220, "to_y": 900, "note": "three reds"})
+    assert move["action"] == "drag"
+    it.do(move)
+    assert "input swipe 100 900 220 900 250" in phone.commands
+    with pytest.raises(PhoneError, match="outside"):
+        it.judged({"action": "tap", "x": 5000, "y": 1})
+
+
+@pytest.mark.parametrize(("app", "game"), [("com.chat.custom", "false"), ("com.mybank.game", "true")])
+def test_a_nameless_point_asks_outside_games_and_in_money_apps(
+    phone: Phone, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, app: str, game: str
+) -> None:
+    _game(phone, monkeypatch, app, game)
+    assert Android(tmp_path).judged({"action": "tap", "x": 100, "y": 900})["action"] == "send"
+
+
+def test_a_point_on_a_named_button_is_judged_as_that_button(phone: Phone, tmp_path: Path) -> None:
+    phone.at = "chat"
+    judged = Android(tmp_path).judged({"action": "tap", "x": 990, "y": 2300})
+    assert (judged["action"], judged["presses"]) == ("send", "Send")
+
+
 def test_the_kept_reader_is_started_again_when_it_has_stopped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     started: list[Any] = []
 
