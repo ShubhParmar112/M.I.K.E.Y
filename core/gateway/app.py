@@ -237,8 +237,8 @@ class TurnRequest(BaseModel):
     #: only asks for a spoken rendering alongside it. Empty = typed, or spoken in
     #: the written language, so there is nothing extra to produce.
     spoken_language: str = ""
-    #: "phone" when the person is on their phone, so `open` acts there.
-    surface: str = Field(default="", pattern="^(|phone)$")
+    #: Where the person is: "phone" (the iPhone, so `open` acts there), "android" or "".
+    surface: str = Field(default="", pattern="^(|phone|android)$")
 
 
 class VoiceState(BaseModel):

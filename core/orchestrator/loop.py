@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import subprocess
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -33,6 +34,8 @@ from core.orchestrator.tiering import classify_tier
 from core.policy.engine import ActionRequest, Decision, PolicyEngine
 from core.policy.preview import PREVIEWABLE, Preview, Previewer
 from core.reach import files
+from core.reach.android import Android, PhoneError
+from core.reach.phone import APPS
 from core.reach.projects import ProjectRegistry
 from core.reflex.reflex import TOOL as REFLEX_TOOL
 from core.reflex.reflex import Reflex, Reply, Request
@@ -43,6 +46,8 @@ from core.voice.language import (
     spoken_turn_instruction,
 )
 
+OLD_SCREEN_CHARS = 1_500  # kept of each phone screen once there is a newer one
+PHONE_STEPS = 40  # one tap is one step, so using the Android phone takes more of them
 MAX_STEPS = 12  # hard stop against runaway loops (review M8's tiny Gen 1 cousin)
 # How long the previous turn's brain still informs routing. Long enough to cover a
 # pause mid-conversation, short enough that a new sitting starts clean — the CLI
@@ -58,7 +63,7 @@ MEMORY_TOOLS = {"memory_recall", "memory_remember", "memory_forget"}
 # whole purpose is to act OUTSIDE the sandbox, on repositories and applications the
 # executor is built to refuse. Their boundary is the project registry instead —
 # see core/reach/projects.py, which the user controls and the model cannot.
-REACH_TOOLS = {"git", "github", "open", "screen"}
+REACH_TOOLS = {"git", "github", "open", "screen", "android"}
 INPROCESS_TOOLS = MEMORY_TOOLS | {"ingest"} | REACH_TOOLS
 MEMORY_SNIPPET_CHARS = 700
 
@@ -121,14 +126,26 @@ COMPUTER_ONLY_REFLEXES = frozenset({
     "previous_track",
 })
 ON_PHONE = (
-    "\n\nThey are talking to you from their phone. `open` opens apps and links on the "
+    "\n\nThey are talking to you from their iPhone, so \"my phone\" is that one. `open` opens apps and links on the "
     "phone (device \"phone\", the default now): an app by name ('google photos', "
     "'whatsapp'), or a link that hands it something, e.g. whatsapp://send?text=..., "
     "sms:NUMBER&body=..., tel:NUMBER, comgooglemaps://?daddr=PLACE, or "
     "shortcuts://run-shortcut?name=NAME to run one of their Shortcuts (alarms, timers, "
-    "messages, anything Shortcuts can do). You cannot see inside phone apps. Use device "
-    "\"computer\" only when they ask for the computer."
+    "messages, anything Shortcuts can do). Apps you can open by name: "
+    + ", ".join(sorted(APPS)) + ". Others (Calculator, Camera, Clock) have no link a "
+    "page may open. An iPhone opens one app per answer, the first; any others are "
+    "shown as links for them to tap, so say so. You cannot see inside phone apps. Use "
+    "device \"computer\" only when they ask for the computer. Their other phone, the "
+    "Android (Realme), you use yourself with the `android` tool: do there what the iPhone "
+    "does not allow, when they ask for it."
 )
+ON_ANDROID = (
+    "\n\nThey are talking to you from their Android phone (Realme), the one the `android` "
+    "tool uses, so \"open\" and \"my phone\" mean that tool. Use `open` and `screen` only "
+    "when they ask for the computer."
+)
+#: Named, it is never this computer's screen that is meant.
+_ANDROID_SAID = re.compile(r"\b(?:android|realme|my (?:other |old |spare )?phone)\b", re.I)
 
 
 class ApprovalRegistry:
@@ -216,6 +233,7 @@ class Orchestrator:
         self._mcp = mcp
         # Requests answered at once, without a model. None sends everything to one.
         self._reflex = reflex
+        self._android = Android(config.home)
         self._part_chars = FILE_PART_CHARS.get(config.provider, TOOL_RESULT_BUDGET_CHARS - 1_000)
         self._previewer = Previewer(executor, memory, projects)
         self._assembler = ContextAssembler(
@@ -225,13 +243,16 @@ class Orchestrator:
     async def run_turn(
         self, session_id: str, user_input: str, *, spoken_language: str = "", surface: str = ""
     ) -> AsyncIterator[StreamEvent]:
-        """`surface` "phone": the person is on their phone, where `open` acts."""
+        """`surface` is where the person is: "phone" (the iPhone, where `open` acts),
+        "android" (the phone the `android` tool uses), or "" for this computer."""
         turn_id = ulid()
         on_phone = surface == "phone"
+        elsewhere = bool(surface) or bool(_ANDROID_SAID.search(user_input))
+        phone_links = 0  # an iPhone opens only the first; the rest wait as links
         if self._reflex is not None:
             # In a thread: matching "open ..." can mean asking Windows what is installed.
             request = await asyncio.to_thread(self._reflex.hear, user_input)
-            if request is not None and not (on_phone and request.action in COMPUTER_ONLY_REFLEXES):
+            if request is not None and not (elsewhere and request.action in COMPUTER_ONLY_REFLEXES):
                 yield StreamEvent(
                     "status",
                     {"turn_id": turn_id, "provider": self._gateway.provider,
@@ -282,8 +303,8 @@ class Orchestrator:
                 spoken_language, written_language
             )
             ctx = replace(ctx, system=ctx.system + extra)
-        if on_phone:
-            ctx = replace(ctx, system=ctx.system + ON_PHONE)
+        if surface:
+            ctx = replace(ctx, system=ctx.system + (ON_PHONE if on_phone else ON_ANDROID))
         self._memory.record(
             Event(
                 type=EventType.USER_MESSAGE.value,
@@ -336,7 +357,11 @@ class Orchestrator:
         denied_signatures: set[str] = set()  # user-denied actions this turn
         auto_denies = 0
 
-        for _step in range(MAX_STEPS):
+        steps = MAX_STEPS
+        phone_screen = -1  # where in `messages` the Android phone's last screen is
+        for step in range(PHONE_STEPS):
+            if step >= steps:
+                break
             try:
                 resp = await self._gateway.complete(ctx.system, messages, brain_tools, meta)
             except Exception as exc:
@@ -404,6 +429,7 @@ class Orchestrator:
                 ChatMessage(role="assistant", text=resp.text, tool_calls=resp.tool_calls)
             )
 
+            phone_moved = False
             for tc in resp.tool_calls:
                 yield StreamEvent(
                     "action",
@@ -434,6 +460,33 @@ class Orchestrator:
                         ChatMessage(role="tool_result", text=result_text, tool_call_id=tc.id)
                     )
                     continue
+
+                if tc.name == "android":
+                    steps = PHONE_STEPS
+                    wrong = ""
+                    if phone_moved:
+                        # Its numbers were for the screen before the last press.
+                        wrong = "one action at a time on the phone: read the new screen first"
+                    else:
+                        try:
+                            tc = replace(tc, arguments=await asyncio.to_thread(
+                                self._android.judged, tc.arguments
+                            ))
+                        except PhoneError as exc:
+                            wrong = str(exc)
+                    phone_moved = True
+                    if wrong:
+                        self._traces.span(
+                            turn_id, "tool_call", {"tool": tc.name, "ok": False, "output": wrong[:2000]},
+                            parent_id=root,
+                        )
+                        yield StreamEvent(
+                            "action_result", {"tool": tc.name, "ok": False, "output": wrong}
+                        )
+                        messages.append(
+                            ChatMessage(role="tool_result", text=wrong, tool_call_id=tc.id)
+                        )
+                        continue
 
                 # The user's denial is enforced by the system, not by the model's
                 # obedience: an identical re-proposal never reaches the user again.
@@ -590,10 +643,13 @@ class Orchestrator:
                         elif tc.name == "open" and tc.arguments.get(
                             "device", "phone" if on_phone else "computer"
                         ) == "phone":
-                            result, link = self._phone_open(tc.arguments, on_phone)
+                            result, link = self._phone_open(
+                                tc.arguments, on_phone, first=phone_links == 0
+                            )
                             if link is not None:
+                                phone_links += 1
                                 yield StreamEvent("phone_open", link)
-                        elif tc.name in ("open", "screen"):
+                        elif tc.name in ("open", "screen", "android"):
                             # In a thread: it may look through folders or wait for an app.
                             result = await asyncio.to_thread(
                                 self._call_reach_tool, tc.name, tc.arguments
@@ -662,10 +718,20 @@ class Orchestrator:
                         tool_call_id=tc.id,
                     )
                 )
+                if tc.name == "android" and "On the Android phone now" in result_text:
+                    if phone_screen >= 0:
+                        # What it said is kept, or he goes back to read it again and again.
+                        # Its numbers are not: they belong to buttons that are gone.
+                        old = messages[phone_screen]
+                        said = old.text.replace("On the Android phone now", "An earlier screen")
+                        messages[phone_screen] = replace(
+                            old, text=re.sub(r"^\[\d+\] ", "- ", said, flags=re.M)[:OLD_SCREEN_CHARS]
+                        )
+                    phone_screen = len(messages) - 1
 
         yield StreamEvent(
             "error",
-            {"message": f"turn exceeded {MAX_STEPS} steps and was stopped (runaway guard)"},
+            {"message": f"turn exceeded {steps} steps and was stopped (runaway guard)"},
         )
 
     async def _act_at_once(
@@ -1064,16 +1130,16 @@ class Orchestrator:
 
     @staticmethod
     def _phone_open(
-        args: dict[str, Any], on_phone: bool
+        args: dict[str, Any], on_phone: bool, *, first: bool = True
     ) -> tuple[ExecResult, dict[str, str] | None]:
         """What `open` does when it is meant for the phone: the link for the page to
         open, or why there is none."""
-        from core.reach.phone import APPS, phone_link
+        from core.reach.phone import phone_link
 
         if not on_phone:
             return ExecResult(
-                False, "They are not talking from their phone, so nothing can open there. "
-                "Ask them to ask from the phone.", False,
+                False, "They are not talking from their iPhone, so nothing can open there. "
+                "For their Android phone use the `android` tool.", False,
             ), None
         found = phone_link(str(args.get("target", "")))
         if found is None:
@@ -1084,7 +1150,12 @@ class Orchestrator:
                 "Shortcuts.", False,
             ), None
         name, url = found
-        return ExecResult(True, f"Opened {name} on their phone.", False), {"name": name, "url": url}
+        said = (
+            f"Opened {name} on their phone." if first else
+            f"{name} is shown on their phone as a link to tap: an iPhone opens only the "
+            "first app per answer."
+        )
+        return ExecResult(True, said, False), {"name": name, "url": url}
 
     def _call_reach_tool(self, name: str, args: dict[str, Any]) -> ExecResult:
         """Tools that act outside the sandbox, on things the user registered.
@@ -1161,6 +1232,13 @@ class Orchestrator:
 
         if name == "screen":
             return self._use_screen(args)
+
+        if name == "android":
+            # Tainted: a phone's screen is full of what other people wrote.
+            try:
+                return ExecResult(True, self._android.do(args), True)
+            except (PhoneError, OSError) as exc:
+                return ExecResult(False, str(exc), True)
 
         if self._projects is None:
             return ExecResult(

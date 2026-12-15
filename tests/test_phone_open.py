@@ -73,7 +73,7 @@ async def test_from_the_phone_open_acts_on_the_phone(tmp_path: Path, monkeypatch
     seen = await _run(orch, "open google photos", surface="phone")
     opened = [ev.data for ev in seen if ev.kind == "phone_open"]
     assert opened == [{"name": "google photos", "url": "googlephotos://"}]
-    assert "talking to you from their phone" in model.systems[0]  # the model knows where they are
+    assert "talking to you from their iPhone" in model.systems[0]  # the model knows where they are
     assert next(ev for ev in seen if ev.kind == "action_result").data["ok"] is True
 
 
@@ -84,7 +84,7 @@ async def test_from_the_computer_the_phone_is_out_of_reach(tmp_path: Path, monke
     assert not [ev for ev in seen if ev.kind == "phone_open"]
     result = next(ev for ev in seen if ev.kind == "action_result").data
     assert result["ok"] is False and "phone" in result["output"]
-    assert "from their phone" not in model.systems[0]
+    assert "from their iPhone" not in model.systems[0]
 
 
 async def test_an_instant_open_from_the_phone_goes_to_the_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -106,3 +106,24 @@ async def test_five_apps_at_once_each_open_or_say_what_can(tmp_path: Path, monke
     assert [ev.data["name"] for ev in seen if ev.kind == "phone_open"] == ["whatsapp", "spotify", "youtube", "google maps"]
     missed = [ev.data for ev in seen if ev.kind == "action_result" and not ev.data["ok"]]
     assert len(missed) == 1 and "calculator" in missed[0]["output"] and "whatsapp" in missed[0]["output"]
+
+
+async def test_only_the_first_app_is_said_to_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An iPhone opens one app per answer; Mikey must not claim all of them are open."""
+    monkeypatch.setenv("MIKEY_HOME", str(tmp_path))
+    calls = [ToolCall(id=ulid(), name="open", arguments={"target": t}) for t in ("whatsapp", "spotify")]
+    orch, model = _orch(tmp_path, [ModelResponse(text="", tool_calls=calls), ModelResponse(text="Done.", tool_calls=[])])
+    seen = await _run(orch, "open whatsapp and spotify", surface="phone")
+    first, second = [ev.data["output"] for ev in seen if ev.kind == "action_result"]
+    assert first.startswith("Opened whatsapp") and "link to tap" in second
+    assert "google photos" in model.systems[0] and "Calculator" in model.systems[0]  # the list, up front
+
+
+async def test_a_later_turn_sees_what_the_tools_did(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without this it said "I hadn't actually run anything" about a turn that had."""
+    monkeypatch.setenv("MIKEY_HOME", str(tmp_path))
+    orch, model = _orch(tmp_path, [*_open("google photos"), ModelResponse(text="Yes, sir.", tool_calls=[])])
+    await _run(orch, "open google photos", surface="phone")
+    await _run(orch, "did that work?", surface="phone")
+    earlier = [m.text for m in model.calls[-1] if m.role == "assistant"]
+    assert earlier and "open google photos: done" in earlier[-1]

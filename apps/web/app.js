@@ -255,11 +255,13 @@ function openOnPhone(ev) {
   return phoneLink(ev);
 }
 
-const SURFACE = HERE ? "" : "phone";
+const SURFACE = HERE ? "" : /Android/.test(navigator.userAgent) ? "android" : "phone";
 
 const RENDER = {
-  phone_open(ev) {
-    say(el("p", openOnPhone(ev)));
+  phone_open(ev, state) {
+    // An iPhone opens one app per answer; the rest stay as links to tap.
+    say(el("p", state.opened ? phoneLink(ev) : openOnPhone(ev)));
+    state.opened = true;
   },
   status(ev, state) {
     Object.assign(state, { provider: ev.provider, brain: ev.brain, turn: ev.turn_id });
@@ -598,27 +600,38 @@ let recorder = null;
 const voiceOut = new Audio();
 // A tenth of a second of silence: an iPhone lets a page play sound later only if it played some during a tap.
 const SILENCE = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQQAAACAgICA";
+let openAfter = null; // the app to open once the answer has been said
+/** Speaking is over: open the app it promised. Opening it earlier would leave the page mid-sentence. */
 const spoke = () => {
   if (phoneNow.state === "speaking") phoneNow.state = "asleep";
+  const url = openAfter;
+  openAfter = null;
+  if (url) location.href = url;
 };
-voiceOut.onended = spoke;
+voiceOut.onended = voiceOut.onerror = spoke;
 
 /** The answer in the computer's voice, so Mikey sounds the same everywhere; the phone's own if that fails. */
 async function phoneSay(final) {
   phoneNow.state = "speaking";
+  let clip;
   try {
-    const clip = await wire.say(final);
-    if (phoneNow.state !== "speaking") return; // stopped while it was being made
+    clip = await wire.say(final);
+  } catch {
+    clip = null;
+  }
+  if (phoneNow.state !== "speaking") return; // stopped while it was being made
+  if (clip) {
     URL.revokeObjectURL(voiceOut.src);
     voiceOut.src = URL.createObjectURL(clip);
-    await voiceOut.play();
-  } catch {
-    const other = final.spoken && final.spoken_language && final.spoken_language !== "en";
-    const line = new SpeechSynthesisUtterance(other ? final.spoken : readAnswer(final.text).body);
-    line.lang = other && final.spoken_language === "hi" ? "hi-IN" : "en-IN";
-    line.onend = line.onerror = spoke;
-    speechSynthesis.speak(line);
+    // A failed or interrupted play ends the answer; switching to the phone's voice midway would be another voice.
+    return voiceOut.play().catch(spoke);
   }
+  // The computer's voice could not be made at all: the whole answer in the phone's own.
+  const other = final.spoken && final.spoken_language && final.spoken_language !== "en";
+  const line = new SpeechSynthesisUtterance(other ? final.spoken : readAnswer(final.text).body);
+  line.lang = other && final.spoken_language === "hi" ? "hi-IN" : "en-IN";
+  line.onend = line.onerror = spoke;
+  speechSynthesis.speak(line);
 }
 
 async function phoneListen() {
@@ -658,12 +671,9 @@ async function phoneAsk(clip) {
   phoneNow.state = "thinking";
   let final = null;
   await guarded(async () => {
-    for await (const ev of wire.turn(phoneSession, heard.text, undefined, heard.language, "phone")) {
+    for await (const ev of wire.turn(phoneSession, heard.text, undefined, heard.language, SURFACE)) {
       if (ev.kind === "action") turn.steps.push({ tool: ev.tool, ok: null });
-      else if (ev.kind === "phone_open") {
-        (turn.opened ??= []).push(ev);
-        openOnPhone(ev);
-      }
+      else if (ev.kind === "phone_open") (turn.opened ??= []).push(ev);
       else if (ev.kind === "action_result") {
         const step = turn.steps.findLast((s) => s.tool === ev.tool && s.ok === null);
         if (step) step.ok = ev.ok;
@@ -672,9 +682,10 @@ async function phoneAsk(clip) {
       else if (ev.kind === "final") final = ev;
     }
   });
+  openAfter = turn.opened?.[0]?.url ?? null;
   if (!final) {
-    phoneNow.state = "asleep";
-    return;
+    phoneNow.state = "speaking";
+    return spoke();
   }
   turn.said = final.text;
   turn.answer = final;
@@ -690,7 +701,8 @@ async function pressVoice() {
   else {
     voiceOut.pause();
     speechSynthesis.cancel();
-    phoneNow.state = "asleep";
+    phoneNow.state = "speaking";
+    spoke(); // stopping the voice still opens what was asked for
   }
 }
 $("voice-press").addEventListener("click", pressVoice);

@@ -353,6 +353,21 @@ alarms and timers included. Known apps are listed in `core/reach/phone.py`. What
 cannot do on any iPhone: see inside an app, read your messages or photos, or send
 anything without you pressing send. Apple allows no app to do that.
 
+**An Android phone he uses by himself.** Plug in an Android phone with USB debugging on
+and run `mikey android`. From then on, "open WhatsApp on my Realme and tell Rahul I'll be
+late" works from the computer, the iPhone or the Android itself: MIKEY reads that phone's
+screen as text and taps, types and swipes through adb (`core/reach/android.py`). After the
+first time it needs no cable until the phone restarts; with Tailscale on the phone it works
+from any network.
+
+Looking, opening, typing and scrolling never ask. Any press that cannot be undone (Send,
+Pay, Delete, Call, Install, a button with no name) asks first and shows what is typed and
+where, and every press in a money app asks. The code decides which presses those are, from
+the button, not the model. Passwords and PINs are yours to type. Limits: the phone has to
+be unlocked; text only, so games, the picture in a photo and most videos are invisible to
+him; he types English letters only; and what is on the screen goes to whichever model is
+answering, like the computer's `screen` tool.
+
 What it does not do: work while this computer is off, or finish a reply after the
 page is closed. A reply cut off that way is stopped and says so.
 

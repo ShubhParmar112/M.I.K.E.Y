@@ -148,6 +148,8 @@ def classify(tool: str, args: dict[str, Any]) -> Impact:
         return Impact(False, True, "reads the repository")
     if tool == "screen" and str(args.get("action", "")).lower() == "send":
         return Impact(True, False, "presses Enter: whatever is typed there is sent")
+    if tool == "android" and str(args.get("action", "")).lower() == "send":
+        return Impact(True, False, "presses something on the Android phone that may not be undone")
     if tool == "open":
         return Impact(False, True, "opens something on screen; changes nothing")
     if tool == "run_command":

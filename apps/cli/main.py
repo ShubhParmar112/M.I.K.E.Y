@@ -147,6 +147,25 @@ def devices_cmd() -> None:
         console.print(f"[bold]{d.name}[/bold] · since {d.enrolled.astimezone():%d %b %Y %H:%M}")
 
 
+@app.command("android")
+def android_cmd(
+    cable: bool = typer.Option(False, help="keep using the cable; do not switch to the network"),
+) -> None:
+    """Connect the Android phone Mikey uses by himself. Plug it in the first time, and
+    again after the phone restarts."""
+    from core.reach.android import Android, PhoneError
+
+    phone = Android(CONFIG.home)
+    try:
+        console.print(f"[green]connected:[/green] {phone.about()}")
+        if not cable:
+            console.print(f"answers without the cable at {phone.unplug()}, until it restarts")
+        console.print(phone.look().text(), markup=False)
+    except PhoneError as exc:
+        console.print(f"[red]{exc}[/red]", highlight=False)
+        raise typer.Exit(1) from None
+
+
 @app.command("revoke")
 def revoke_cmd(name: str = typer.Argument(..., help="the device to cut off")) -> None:
     """Cut a device off. Takes effect on its next request; no restart needed."""

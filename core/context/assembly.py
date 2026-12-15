@@ -190,6 +190,18 @@ class ContextAssembler:
             types=[EventType.USER_MESSAGE.value, EventType.ASSISTANT_MESSAGE.value],
             limit=HISTORY_FETCH,
         )
+        # What each earlier reply's tools did. Without it a model sees only the words
+        # and can talk itself out of something it really did ("I hadn't run anything").
+        did: dict[str, list[str]] = {}
+        for act in self._events.recent(types=[EventType.ACTION_EXECUTED.value], limit=HISTORY_FETCH):
+            if act.tier is Tier.T0 and not private_ok:
+                continue
+            args = act.payload.get("args") or {}
+            what = next((str(v) for v in args.values() if isinstance(v, str)), "")[:60]
+            done = "done" if act.payload.get("ok") else "failed"
+            did.setdefault(str(act.payload.get("turn_id")), []).append(
+                f"{act.payload.get('tool')} {what}: {done}".replace("  ", " ")
+            )
         messages: list[ChatMessage] = []
         included: list[str] = []
         used = len(user_input)
@@ -205,6 +217,9 @@ class ContextAssembler:
                 break
             hidden = ev.tier is Tier.T0 and not private_ok
             text = WITHHELD if hidden else str(ev.payload.get("text", ""))
+            steps = did.get(str(ev.payload.get("turn_id")))
+            if steps and not hidden and ev.type == EventType.ASSISTANT_MESSAGE.value:
+                text = f"[system note, not part of the reply: tools run for it: {'; '.join(steps)}]\n{text}"
             if used + len(text) > self._budget:
                 break
             role = "user" if ev.type == EventType.USER_MESSAGE.value else "assistant"

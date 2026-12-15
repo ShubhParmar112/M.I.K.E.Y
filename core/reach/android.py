@@ -1,0 +1,499 @@
+"""An Android phone that Mikey uses by himself, over adb.
+
+He reads the screen as text, the way a screen reader does, and taps, types and swipes.
+Two things make that safe enough to do without asking every time. A press that cannot be
+taken back ("Send", "Pay", "Delete") is recognised here, from the button itself, and
+becomes `send`, which is asked about: the model is not trusted to say so. And such a press
+reads the whole screen again first, so it lands on what was agreed to or nowhere.
+
+Android takes five seconds to start its screen reader, so one is kept running: our own
+(android_reader/), because the usual one, uiautomator2, opens a port without a password to
+everyone on the same network.
+
+shortcut: text only, so games and other apps that draw their own screen cannot be used;
+upgrade when a model that sees pictures is wired in.
+shortcut: button names are recognised in English; add others if the phone's language changes.
+"""
+
+from __future__ import annotations
+
+import os
+import queue
+import re
+import shlex
+import shutil
+import subprocess
+import threading
+import time
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+PORT = 5555
+MAX_SCREEN = 5_000
+MAX_TEXT = 2_000
+#: Longer than a search anybody means: it could be carrying text out in an address.
+MAX_SEARCH = 200
+
+ACTIONS = ("look", "open", "tap", "hold", "type", "swipe", "back", "home", "enter", "notifications", "send")
+#: The window in front. Quick, so it can be checked before every press.
+_FRONT = "dumpsys window | grep mCurrentFocus; true"
+_KEYS = {"back": 4, "home": 3, "enter": 66}
+
+#: Words on a button that does something nobody can take back.
+_FINAL = (
+    r"send|post|publish|share|submit|pay|buy|purchase|order|checkout|book|donate|transfer|withdraw|"
+    r"subscribe|call|dial|answer|delete|remove|erase|clear (?:all|chat|data|history|storage)|reset|uninstall|install|update|format|"
+    r"confirm|ok|okay|yes|accept|agree|allow|while using the app|only this time|log ?out|sign ?out|"
+    r"block|report|leave|unfriend|unfollow|discard|deactivate|turn off|place order|proceed"
+)
+_FINAL_FIRST = re.compile(rf"(?:{_FINAL})\b", re.I)
+_FINAL_ANY = re.compile(rf"\b(?:{_FINAL})\b", re.I)
+#: Apps where every press asks: money.
+_MONEY = re.compile(
+    r"bank|upi|paisa|phonepe|paytm|\bpay\b|wallet|paypal|cred\b|zerodha|groww|upstox|binance|coin|"
+    r"mobikwik|yono|stocks?|trading", re.I,
+)
+#: Links that would run something or move money instead of showing a page.
+_LINK = re.compile(r"(?:https?|tel|sms|smsto|mailto|geo|market|whatsapp|googlechrome)://?\S+|(?:tel|sms|smsto|mailto|geo):\S+", re.I)
+#: Names people use that are not in the package's own name.
+_PACKAGES = {
+    "gmail": "com.google.android.gm", "play store": "com.android.vending", "x": "com.twitter.android",
+    "twitter": "com.twitter.android", "messenger": "com.facebook.orca", "facebook": "com.facebook.katana",
+    "google": "com.google.android.googlequicksearchbox", "phone": "com.google.android.dialer",
+    "google photos": "com.google.android.apps.photos", "maps": "com.google.android.apps.maps",
+    "google maps": "com.google.android.apps.maps", "drive": "com.google.android.apps.docs",
+    "google drive": "com.google.android.apps.docs", "whatsapp": "com.whatsapp",
+}
+_PLAIN = str.maketrans({"’": "'", "‘": "'", "“": '"', "”": '"', "–": "-", "—": "-", "…": "...", "₹": "Rs ", "\n": " ", "\t": " "})
+
+
+class PhoneError(RuntimeError):
+    """Why the phone could not be used, in words for the person."""
+
+
+@dataclass(frozen=True)
+class Item:
+    """Something on the screen that can be pressed or typed into."""
+
+    label: str
+    name: str  # what the app's own code calls it
+    box: tuple[int, int, int, int]
+    field: bool = False
+    password: bool = False
+    focused: bool = False
+    text: str = ""
+
+
+@dataclass(frozen=True)
+class Screen:
+    app: str
+    lines: tuple[str, ...]
+    items: tuple[Item, ...]
+    size: tuple[int, int]
+    window: str = ""  # Android's own name for the window in front
+
+    @property
+    def field(self) -> Item | None:
+        fields = [i for i in self.items if i.field]
+        return next((i for i in fields if i.focused), fields[0] if len(fields) == 1 else None)
+
+    def text(self) -> str:
+        shown = "\n".join(self.lines)
+        if len(shown) > MAX_SCREEN:
+            shown = shown[:MAX_SCREEN] + "\n(more below: swipe up)"
+        return f"On the Android phone now ({self.app}):\n{shown or '(nothing readable; it may be drawing its own screen)'}"
+
+
+def find_adb() -> str | None:
+    """Android's own tool for this: from the PATH, or from the Android SDK."""
+    if found := os.environ.get("MIKEY_ADB") or shutil.which("adb"):
+        return found
+    sdk = Path(os.environ.get("LOCALAPPDATA", "")) / "Android/Sdk/platform-tools/adb.exe"
+    return str(sdk) if sdk.is_file() else None
+
+
+def read_screen(xml: str) -> Screen:
+    """The screen from what Android's accessibility service says is on it."""
+    start, end = xml.find("<hierarchy"), xml.rfind("</hierarchy>")
+    if start < 0 or end < 0:
+        raise PhoneError("the phone would not say what is on its screen (a playing video can cause that)")
+    root = ET.fromstring(xml[start:end + 12])
+    lines: list[str] = []
+    items: list[Item] = []
+
+    def own(node: ET.Element) -> str:
+        return " ".join((node.get("text") or node.get("content-desc") or "").split())
+
+    def pressable(node: ET.Element) -> bool:
+        return any(node.get(k) == "true" for k in ("clickable", "long-clickable", "checkable")) or is_field(node)
+
+    def is_field(node: ET.Element) -> bool:
+        return (node.get("class") or "").endswith(("EditText", "AutoCompleteTextView"))
+
+    def inside(node: ET.Element) -> list[str]:
+        said = [own(node)] if own(node) else []
+        for child in node:
+            if not pressable(child):
+                said += inside(child)
+        return said
+
+    def walk(node: ET.Element, spoken: bool) -> None:
+        pressed = pressable(node)
+        if pressed:
+            box = [int(n) for n in re.findall(r"-?\d+", node.get("bounds") or "")]
+            if len(box) == 4 and box[2] > box[0] and box[3] > box[1]:
+                name = (node.get("resource-id") or "").rpartition("/")[2].replace("_", " ")
+                secret = node.get("password") == "true"
+                label = "" if secret else " · ".join(dict.fromkeys(inside(node)))[:160]
+                items.append(Item(
+                    label, name, (box[0], box[1], box[2], box[3]), is_field(node), secret,
+                    node.get("focused") == "true", "" if secret else (node.get("text") or ""),
+                ))
+                kind = " (password box)" if secret else " (text box)" if is_field(node) else ""
+                if node.get("checkable") == "true":
+                    kind += " (on)" if node.get("checked") == "true" else " (off)"
+                lines.append(f"[{len(items)}] {label or name or 'unlabelled button'}{kind}")
+        elif not spoken and own(node):
+            lines.append(own(node)[:400])
+        for child in node:
+            walk(child, spoken or pressed)
+
+    walk(root, False)
+    first = next((n for n in root.iter("node")), None)
+    size = [int(n) for n in re.findall(r"\d+", (first.get("bounds") if first is not None else "") or "")]
+    return Screen(
+        (first.get("package") if first is not None else "") or "unknown", tuple(lines), tuple(items),
+        (size[2], size[3]) if len(size) == 4 else (1080, 2400), xml[end + 12:].strip(),
+    )
+
+
+def is_final(item: Item | None, app: str) -> bool:
+    """Whether pressing this may do something that cannot be taken back."""
+    if _MONEY.search(app.replace(".", " ")) or item is None:
+        return True
+    if item.field:
+        return False
+    said = item.label or item.name
+    # A chat called "Rahul · please send it" is not a Send button, so longer text has to start with the word.
+    return not said or bool(_FINAL_FIRST.match(said) or (len(said.split()) <= 4 and _FINAL_ANY.search(said)))
+
+
+class _Reader:
+    """The phone's screen reader, kept running for as long as it is being used."""
+
+    JAR = Path(__file__).with_name("android_reader") / "reader.jar"
+    THERE = "/data/local/tmp/mikey-reader.jar"
+    END = "--mikey-end--"
+
+    def __init__(self, adb: str, serial: str) -> None:
+        quiet = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.run(
+            [adb, "-s", serial, "push", str(self.JAR), self.THERE],
+            check=True, capture_output=True, timeout=20, creationflags=quiet,
+        )
+        self._run = subprocess.Popen(
+            [adb, "-s", serial, "shell",
+             f"CLASSPATH=/system/framework/uiautomator.jar:{self.THERE} exec app_process / Reader"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=quiet,
+        )
+        self._said: queue.Queue[str | None] = queue.Queue()
+        threading.Thread(target=self._listen, daemon=True).start()
+
+    def _listen(self) -> None:
+        assert self._run.stdout is not None
+        for line in self._run.stdout:
+            self._said.put(line.decode("utf-8", "replace"))
+        self._said.put(None)
+
+    def read(self, seconds: float = 20) -> str | None:
+        """The screen, or None when the reader has stopped."""
+        assert self._run.stdin is not None
+        try:
+            self._run.stdin.write(b"look\n")
+            self._run.stdin.flush()
+            lines: list[str] = []
+            ends = time.monotonic() + seconds
+            while (line := self._said.get(timeout=max(0.1, ends - time.monotonic()))) is not None:
+                if line.strip() == self.END:
+                    return "".join(lines)
+                lines.append(line)
+        except (OSError, queue.Empty):
+            pass
+        self.close()
+        return None
+
+    def close(self) -> None:
+        self._run.kill()
+
+
+class Android:
+    def __init__(self, home: Path) -> None:
+        self._saved = home / "android-phone.txt"  # where it answers without a cable
+        self._seen: Screen | None = None
+        self._using = ""
+        self._reader: _Reader | None = None
+
+    # --- the connection ------------------------------------------------------
+
+    def _adb(self, *args: str, seconds: float = 30) -> str:
+        adb = find_adb()
+        if adb is None:
+            raise PhoneError("Android's adb tool is not installed on this computer")
+        try:
+            done = subprocess.run(
+                [adb, *args], capture_output=True, timeout=seconds, stdin=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise PhoneError("the Android phone did not answer in time") from exc
+        out = done.stdout.decode("utf-8", "replace")
+        if done.returncode:
+            why = (done.stderr.decode("utf-8", "replace") or out).strip()[:300]
+            raise PhoneError(f"the Android phone refused: {why}")
+        return out
+
+    def _devices(self) -> dict[str, str]:
+        rows = (line.split() for line in self._adb("devices").splitlines()[1:])
+        return {r[0]: r[1] for r in rows if len(r) >= 2}
+
+    def serial(self) -> str:
+        """The phone to use: the cable first, then the address it was last given."""
+        saved = self._saved.read_text("utf-8").strip() if self._saved.is_file() else ""
+        found = self._devices()
+        if saved and "device" not in found.values():
+            self._adb("connect", saved, seconds=15)
+            found = self._devices()
+        ready = [s for s, state in found.items() if state == "device"]
+        if not ready:
+            if "unauthorized" in found.values():
+                raise PhoneError("unlock the Android phone and tap Allow on its 'Allow USB debugging?' box")
+            raise PhoneError("the Android phone is not connected: plug it in, or run `mikey android`")
+        real = [s for s in ready if not s.startswith("emulator-")] or ready
+        cable = [s for s in real if ":" not in s]
+        if len(cable) > 1:
+            raise PhoneError("more than one Android phone is plugged in; leave only the one to use")
+        return cable[0] if cable else saved if saved in real else real[0]
+
+    def _shell(self, command: str, seconds: float = 30) -> str:
+        self._using = self._using or self.serial()
+        try:
+            return self._adb("-s", self._using, "shell", command, seconds=seconds)
+        except PhoneError:
+            self._using = ""  # unplugged, or moved to another address: find it again next time
+            raise
+
+    def about(self) -> str:
+        return " ".join(self._shell("getprop ro.product.model; getprop ro.build.version.release").split())
+
+    def unplug(self) -> str:
+        """Let the phone answer without its cable, until it restarts. Returns its address."""
+        serial = self.serial()
+        if ":" in serial:
+            return serial
+        # Tailscale's address works on any network; the Wi-Fi one only on this one.
+        found = re.findall(r"inet (\d+\.\d+\.\d+\.\d+)", self._shell("ip -4 addr show"))
+        tail = [a for a in found if a.startswith("100.") and 64 <= int(a.split(".")[1]) <= 127]
+        near = [a for a in found if not a.startswith("127.")]
+        if not (tail or near):
+            raise PhoneError("the Android phone is not on Wi-Fi yet")
+        address = f"{(tail or near)[0]}:{PORT}"
+        self._adb("-s", serial, "tcpip", str(PORT))
+        time.sleep(2)
+        said = self._adb("connect", address, seconds=20)
+        if "connected" not in said:
+            raise PhoneError(f"the phone did not answer at {address}: {said.strip()}")
+        self._saved.write_text(address, encoding="utf-8")
+        return address
+
+    # --- looking -------------------------------------------------------------
+
+    def _quick(self) -> str:
+        """The screen from the reader that stays running. "" when it cannot be used."""
+        for _ in range(2):  # it stops by itself after two idle minutes, so start it again once
+            if self._reader is None:
+                self._using = self._using or self.serial()
+                try:
+                    self._reader = _Reader(find_adb() or "adb", self._using)
+                except (OSError, subprocess.SubprocessError):
+                    return ""
+            if (xml := self._reader.read()) is not None:
+                return xml + self._shell(_FRONT)
+            self._reader = None
+        return ""
+
+    def look(self) -> Screen:
+        dump = "/data/local/tmp/mikey.xml"
+        # Removed first, so a failed look can never show the screen before it.
+        command = f"rm -f {dump}; uiautomator dump {dump} >/dev/null 2>&1; cat {dump} 2>/dev/null; rm -f {dump}; {_FRONT}"
+        for left in (2, 1, 0):
+            try:
+                self._seen = read_screen(self._quick() or self._shell(command))
+                return self._seen
+            except (PhoneError, ET.ParseError) as exc:
+                if not left or (isinstance(exc, PhoneError) and "would not say" not in str(exc)):
+                    raise PhoneError(str(exc)) from exc
+                time.sleep(1)
+        raise AssertionError("unreachable")
+
+    def _item(self, screen: Screen, number: Any) -> Item | None:
+        try:
+            place = int(number)
+        except (TypeError, ValueError):
+            return None
+        return screen.items[place - 1] if 1 <= place <= len(screen.items) else None
+
+    def judged(self, args: dict[str, Any]) -> dict[str, Any]:
+        """The same request, with what it would really press written in, for the policy
+        and for the person asked. Whatever the model claimed about that is replaced."""
+        action = str(args.get("action", "")).strip().lower()
+        plain: dict[str, Any] = {k: args[k] for k in ("on", "target", "text", "replace", "direction") if k in args}
+        if action not in ("tap", "hold", "enter", "send", "swipe", "type"):
+            return {"action": action, **plain}
+        screen = self._seen or self.look()
+        how = action
+        if action == "send":
+            how = "enter" if args.get("on") is None else "tap"
+        if how == "enter":
+            box = screen.field
+            search = box is not None and re.search(r"search|url|address", f"{box.name} {box.label}", re.I)
+            final = not (search and box is not None and len(box.text) <= MAX_SEARCH) or is_final(box, screen.app)
+            pressed = "Enter"
+        elif how in ("tap", "hold"):
+            item = self._item(screen, args.get("on"))
+            if item is None:
+                raise PhoneError(f"there is nothing numbered {args.get('on')} there. {self.look().text()}")
+            final = is_final(item, screen.app)
+            pressed = item.label or item.name or "an unlabelled button"
+        else:
+            final, pressed = is_final(Item(" ", "", (0, 0, 0, 0), field=True), screen.app), ""
+        if not final:
+            return {"action": how, **plain}
+        typed = " | ".join(i.text for i in screen.items if i.field and i.text)
+        return {
+            "action": "send", **plain, "how": how, "presses": pressed, "app": screen.app,
+            "typed": typed[:1000], "screen": " / ".join(screen.lines[:6])[:300],
+        }
+
+    # --- doing ---------------------------------------------------------------
+
+    def do(self, args: dict[str, Any]) -> str:
+        """Carry out a request that `judged` has been over. Returns what the phone then shows."""
+        action = str(args.get("how") or args.get("action", "")).lower()
+        self._wake()
+        if action == "look":
+            return self.look().text()
+        if action == "open":
+            did = self._open(str(args.get("target", "")).strip())
+        elif action in ("tap", "hold", "type"):
+            did = self._press(action, args)
+        elif action == "swipe":
+            did = self._swipe(str(args.get("direction", "up")).lower())
+        elif action == "notifications":
+            self._shell("cmd statusbar expand-notifications")
+            did = "opened the notifications"
+        elif action in _KEYS:
+            if action == "enter":
+                self._same(args, None)
+            self._shell(f"input keyevent {_KEYS[action]}")
+            did = f"pressed {action}"
+        else:
+            raise PhoneError(f"unknown action '{action}'; use one of {', '.join(ACTIONS[:-1])}")
+        time.sleep(2 if action == "open" else 0.5)  # then the reader waits for it to settle
+        return f"{did}.\n\n{self.look().text()}"
+
+    def _wake(self) -> None:
+        state = "dumpsys power | grep mWakefulness=; dumpsys window | grep mDreamingLockscreen; true"
+        now = self._shell(state)
+        if "mWakefulness=Awake" not in now or "mDreamingLockscreen=true" in now:
+            self._shell("input keyevent 224; wm dismiss-keyguard")
+            time.sleep(1)
+            now = self._shell(state)
+        if "mDreamingLockscreen=true" in now:
+            raise PhoneError("the Android phone is locked: ask them to unlock it. Never ask for its PIN")
+
+    def _open(self, target: str) -> str:
+        if not target:
+            raise PhoneError("open needs a 'target': an app or a link")
+        if re.match(r"[a-z][\w+.-]*:", target, re.I):
+            target = target.replace(" ", "%20")
+            if not _LINK.fullmatch(target):
+                raise PhoneError("that kind of link is not opened on the phone")
+            self._shell(f"am start -a android.intent.action.VIEW -d {shlex.quote(target)}")
+            return f"opened {target}"
+        listed = self._shell(
+            "cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER"
+        )
+        apps = dict(re.findall(r"^\s*([\w.]+)/(\S+)\s*$", listed, re.M))
+        said = re.sub(r"^(?:the|my) | app$", "", target.lower().strip())
+        package = next((p for p in (target, _PACKAGES.get(said, "")) if p in apps), "")
+        if not package:
+            near = [p for p in apps if re.sub(r"\W", "", said) in p.lower().replace(".", "")]
+            if len(near) != 1:
+                raise PhoneError(
+                    f"which app is '{target}'? Use its package name as the target: "
+                    f"{', '.join(near or sorted(apps))[:4000]}"
+                )
+            package = near[0]
+        self._shell(f"am start -n {shlex.quote(f'{package}/{apps[package]}')}")
+        return f"opened {package}"
+
+    def _same(self, args: dict[str, Any], item: Item | None) -> None:
+        """Nothing is pressed on a screen other than the one that was judged. Something the
+        person agreed to is compared in full; for the rest the window in front is enough."""
+        before = self._seen
+        if before is not None and "how" not in args and self._shell(_FRONT).strip() == before.window:
+            return
+        now = self.look()
+        typed = [i.text for i in now.items if i.field]
+        if before is None or before.app != now.app or (item is not None and item not in now.items) or (
+            typed != [i.text for i in before.items if i.field]
+        ):
+            raise PhoneError(f"the screen changed before I pressed anything. {now.text()}")
+
+    def _press(self, action: str, args: dict[str, Any]) -> str:
+        before = self._seen
+        if before is None:
+            raise PhoneError("look first")
+        item = self._item(before, args.get("on")) if args.get("on") is not None else before.field
+        if item is None:
+            raise PhoneError("there is nothing with that number on the screen; look again")
+        text = str(args.get("text", "")).translate(_PLAIN)[:MAX_TEXT]
+        if action == "type":
+            if item.password:
+                raise PhoneError("that is a password box: the person types passwords themselves")
+            if not item.field:
+                raise PhoneError("that is not a text box")
+            if not text:
+                raise PhoneError("type needs a 'text'")
+            if not text.isascii() or not text.isprintable():
+                raise PhoneError("only plain English letters can be typed there: no emoji, and write Hindi in English letters")
+        self._same(args, item)
+        x, y = (item.box[0] + item.box[2]) // 2, (item.box[1] + item.box[3]) // 2
+        if action == "hold":
+            self._shell(f"input swipe {x} {y} {x} {y} 900")
+        elif action == "tap" or not item.focused:
+            self._shell(f"input tap {x} {y}")
+        what = item.label or item.name or "it"
+        if action != "type":
+            return f"pressed {what}"
+        time.sleep(0.7)
+        if args.get("replace") and item.text:
+            self._shell("input keyevent 123" + " 67" * min(len(item.text), 300))
+        # Android reads %s as a space, so a real "%s" is split between two calls.
+        for part in re.split(r"(?<=%)(?=s)", text):
+            self._shell(f"input text {shlex.quote(part.replace(' ', '%s'))}")
+        return f"typed it into {what}"
+
+    def _swipe(self, direction: str) -> str:
+        wide, tall = (self._seen or self.look()).size
+        x, y = wide // 2, tall // 2
+        ends = {
+            "up": (x, tall * 7 // 10, x, tall * 3 // 10), "down": (x, tall * 3 // 10, x, tall * 7 // 10),
+            "left": (wide * 8 // 10, y, wide * 2 // 10, y), "right": (wide * 2 // 10, y, wide * 8 // 10, y),
+        }.get(direction)
+        if ends is None:
+            raise PhoneError("swipe needs a 'direction': up, down, left or right")
+        self._shell("input swipe " + " ".join(map(str, ends)) + " 350")
+        return f"swiped {direction}"

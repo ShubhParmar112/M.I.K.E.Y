@@ -93,6 +93,15 @@ ACTION_RULES: dict[str, dict[str, Decision]] = {
     },
     # `send` is the Enter that posts a message or submits a form: nobody can take it back.
     "screen": {"read": Decision.ALLOW, "type": Decision.ALLOW, "send": Decision.ASK},
+    # The Android phone he uses by himself. `send` is any press that cannot be taken back;
+    # core/reach/android.py decides which those are, not the model.
+    "android": {
+        **dict.fromkeys(
+            ("look", "open", "tap", "hold", "type", "swipe", "back", "home", "enter", "notifications"),
+            Decision.ALLOW,
+        ),
+        "send": Decision.ASK,
+    },
     # Set off only by the person's own words (core/reflex), never by a model: it is
     # not in any brain's tool list. That is what makes ALLOW right here.
     "computer": dict.fromkeys(
@@ -110,7 +119,7 @@ ACTION_RULES: dict[str, dict[str, Decision]] = {
 # conversation has, once it touched the web, so asking here meant asking every time.
 TAINT_SAFE_TOOLS = {
     "memory_recall", "fs_read", "fs_list", "fs_write", "web_fetch", "open", "screen", "git",
-    "github", "ingest",
+    "github", "ingest", "android",
 }
 #: The one way out those leave: a page that talks the model into putting what it knows in a
 #: web address. Addresses people mean are shorter than this after the site's name.
@@ -284,7 +293,10 @@ class PolicyEngine:
             # after reading a status must not quietly cover a push — and the same
             # goes for a plugin: approving `playwright:navigate` once is not
             # consent to `playwright:click` for the rest of the session.
-            return f"{req.tool}:{str(req.args.get('action', '')).strip().lower()}"
+            named = f"{req.tool}:{str(req.args.get('action', '')).strip().lower()}"
+            if req.tool == "android":  # "Send" to one person does not cover "Pay", or another chat
+                named += "".join(f":{req.args.get(k, '')}" for k in ("app", "presses", "screen"))
+            return named
         return req.tool
 
     # ---- hash-chained audit (review §5) ----
