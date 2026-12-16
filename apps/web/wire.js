@@ -52,6 +52,8 @@ export const related = (name) => json(`/v1/graph?entity=${enc(name)}`);
 export const turns = () => json("/v1/traces?limit=30").then((r) => r.turns);
 /** A phone recording as text, worked out on the computer: { text, language }. */
 export const hear = (clip) => json("/v1/voice/hear", { method: "POST", body: clip, headers: { "Content-Type": clip.type || "application/octet-stream" } });
+/** Somebody is about to ask: the computer starts what is slow to start. Never worth an error. */
+export const ready = (voice = false) => call(`/v1/ready?voice=${voice}`, { method: "POST" }).catch(() => {});
 /** A finished answer spoken in the computer's own voice, as an audio Blob. */
 export async function say(final) {
   const { text, spoken, spoken_language, tier } = final;

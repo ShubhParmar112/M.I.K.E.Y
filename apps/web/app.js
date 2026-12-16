@@ -335,6 +335,7 @@ function resize() {
   $("input").style.height = `${Math.min($("input").scrollHeight + 2, 200)}px`;
 }
 $("input").addEventListener("input", resize);
+$("input").addEventListener("focus", () => wire.ready());
 $("input").addEventListener("keydown", (e) => {
   // On a phone Enter is the only way to start a new line.
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(pointer: fine)").matches) {
@@ -635,6 +636,7 @@ async function phoneSay(final) {
 }
 
 async function phoneListen() {
+  wire.ready(true);
   voiceOut.src = SILENCE;
   voiceOut.play().catch(() => {});
   speechSynthesis.speak(new SpeechSynthesisUtterance(""));

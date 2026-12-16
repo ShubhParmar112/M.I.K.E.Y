@@ -376,8 +376,8 @@ answering, like the computer's `screen` tool.
 
 **"Hey Mikey" on the Android phone.** `uv run mikey android --app` builds a small app
 (`apps/android`), puts it on the phone over adb and gives it its own key; no code to scan.
-Say "Hey Mikey" and the arc reactor comes up over whatever is open, or over the lock
-screen. Say what you want and stop talking: there is no button. He answers in the voice the
+Say "Hey Mikey" and the voice screen, arc reactor and all, fills the phone, over whatever
+is open or over the lock screen. Say what you want and stop talking: there is no button. He answers in the voice the
 computer has, then listens six seconds more, so a conversation needs his name once. "Stop",
 "that's all" or a tap on the light ends it, and "Hey Mikey" interrupts him.
 
@@ -390,6 +390,12 @@ computer has, then listens six seconds more, so a conversation needs his name on
 - **While he uses the phone himself** he shrinks to a small light in the corner.
 - It is the phone's assistant, so it listens again by itself after a restart. "Stop
   listening" is in its notification and in the app. `mikey revoke android-app` cuts it off.
+
+**How fast.** About four seconds from the end of a question to his voice, when the computer
+is not busy. Claude is started the moment somebody begins to speak or write, and waits. With
+an NVIDIA card and Ollama installed, `uv run python -m core.voice.gpu` (500 MB, once) moves
+the hearing to the card, which takes one second instead of two to ten; without it, or when
+the card is full, the processor does it.
 
 Building it needs a JDK and the Android SDK (platform 34), and downloads 50 MB the first time.
 

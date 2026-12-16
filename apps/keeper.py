@@ -8,15 +8,13 @@ ever has to end a process by a number that may by now be another program's.
 
 from __future__ import annotations
 
+import http.client
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import IO, Any
 
-import httpx
-
-from apps import surface
 from core.config import CONFIG
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -57,10 +55,15 @@ def running() -> bool:
 
 
 def up() -> bool:
+    # Not httpx: that reads every certificate on the computer first, every five seconds.
+    ask = http.client.HTTPConnection("127.0.0.1", CONFIG.port, timeout=4.0)
     try:
-        return surface.rget(f"http://127.0.0.1:{CONFIG.port}/v1/health", timeout=4.0).status_code == 200
-    except (httpx.HTTPError, OSError):
+        ask.request("GET", "/v1/health")
+        return ask.getresponse().status == 200
+    except (http.client.HTTPException, OSError):
         return False
+    finally:
+        ask.close()
 
 
 def code_is_newer() -> bool:

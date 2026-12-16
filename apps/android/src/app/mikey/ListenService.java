@@ -22,6 +22,7 @@ import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.View;
 import android.view.WindowManager;
 
 import org.json.JSONException;
@@ -140,10 +141,12 @@ public final class ListenService extends Service {
         listenFor(turn, Ear.WAIT_FIRST);
         main.post(this::quietNow);
         gateway = new Gateway(this);
-        if (System.currentTimeMillis() - lastUsed > 60_000) new Thread(() -> {
-            // A moment of silence, so that the computer has its hearing ready by the time it is needed.
-            try { new Gateway(this).hear(Ear.wav(new byte[6400])); }
-            catch (IOException | JSONException e) { Log.i(TAG, "warming up: " + e); }
+        new Thread(() -> {
+            try {
+                new Gateway(this).ready();
+            } catch (IOException e) {
+                Log.i(TAG, "not ready: " + e); // and said, if there is a question
+            }
         }).start();
         if (System.currentTimeMillis() - lastUsed > 10 * 60_000) session = "android-" + System.currentTimeMillis();
         lastUsed = System.currentTimeMillis();
@@ -162,7 +165,12 @@ public final class ListenService extends Service {
     private synchronized void sleep() {
         turn++;
         mode = Mode.ASLEEP;
-        main.post(() -> { quietNow(); hide(); });
+        int mine = turn;
+        main.post(() -> {
+            quietNow();
+            if (face != null) face.leave();
+        });
+        main.postDelayed(() -> { if (mine == turn) hide(); }, 280); // once it has faded
     }
 
     private void stopNow() {
@@ -195,6 +203,7 @@ public final class ListenService extends Service {
             }
             if (ENOUGH.matcher(said).matches()) { sleep(); return; }
             String request = said;
+            Log.i(TAG, "understood");
             look("thinking", 0);
             tell(mine, "Thinking", request, "");
             JSONObject[] answer = {null};
@@ -204,6 +213,7 @@ public final class ListenService extends Service {
             lastUsed = System.currentTimeMillis();
             if (answer[0] == null) throw new IOException("no answer came");
             String text = answer[0].optString("text").replaceAll("[*_`#]+", "");
+            Log.i(TAG, "answered");
             tell(mine, "", request, text); // to read while his voice is made
             byte[] voice = to.say(answer[0]);
             if (mine != turn) return;
@@ -285,9 +295,11 @@ public final class ListenService extends Service {
             if (!args.optString("screen").isEmpty()) s.append("\n\nOn the screen: ").append(args.optString("screen"));
         } else {
             JSONObject preview = e.optJSONObject("preview");
-            s.append("Allow ").append(e.optString("tool")).append('?');
-            if (preview != null) s.append("\n\n").append(preview.optString("summary"));
-            s.append("\n\n").append(args);
+            String tool = e.optString("tool"), sum = preview == null ? "" : preview.optString("summary").replace("`", "");
+            s.append(tool.equals("run_command") ? "Run a command on your computer?"
+                : tool.equals("git") ? "Change your git repository?"
+                : tool.equals("memory_forget") ? "Forget something for good?" : "Allow " + tool + "?");
+            s.append("\n\n").append(sum.isEmpty() ? args.toString() : sum);
         }
         return s.length() > 600 ? s.substring(0, 600) + "…" : s.toString();
     }
@@ -315,8 +327,12 @@ public final class ListenService extends Service {
                     listenFor(mine, Ear.WAIT_NEXT); // and go on without his name
                 });
                 player.prepare();
-                if (enter(mine, Mode.SPEAKING)) player.start();
-                else quietNow();
+                if (enter(mine, Mode.SPEAKING)) {
+                    player.start();
+                    Log.i(TAG, "speaking");
+                } else {
+                    quietNow();
+                }
             } catch (IOException | IllegalStateException e) {
                 Log.w(TAG, "cannot play the answer", e);
                 later(mine);
@@ -368,23 +384,35 @@ public final class ListenService extends Service {
         }
         if (lock != null || (shown && tiny == small)) return;
         float dp = getResources().getDisplayMetrics().density;
-        WindowManager.LayoutParams place = new WindowManager.LayoutParams(
-            tiny ? WindowManager.LayoutParams.WRAP_CONTENT : WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-                | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
-                | (tiny ? WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE : 0), PixelFormat.TRANSLUCENT);
-        place.gravity = tiny ? Gravity.TOP | Gravity.END : Gravity.BOTTOM;
+        int side = tiny ? Math.round(104 * dp) : WindowManager.LayoutParams.MATCH_PARENT;
+        WindowManager.LayoutParams place = new WindowManager.LayoutParams(side, side,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+                | (tiny ? WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                    : WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS),
+            PixelFormat.TRANSLUCENT);
+        place.gravity = Gravity.TOP | Gravity.END;
         if (tiny) {
             place.y = Math.round(36 * dp);
             place.alpha = 0.75f; // above 0.8 Android drops the presses made underneath it
         }
+        wholeScreen(face, place, !tiny);
         place.setTitle("Mikey");
         face.small(tiny);
         if (shown) windows().updateViewLayout(face, place);
         else windows().addView(face, place);
         shown = true;
         small = tiny;
+    }
+
+    /** Behind the camera's hole and without the phone's own bars, or with them. */
+    @SuppressWarnings("deprecation") // the newer way does nothing in a window of this kind
+    static void wholeScreen(View view, WindowManager.LayoutParams place, boolean whole) {
+        place.layoutInDisplayCutoutMode = whole
+            ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+        view.setSystemUiVisibility(!whole ? 0 : View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+            | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
     }
 
     /** The lock screen's window is ready for it. */
@@ -402,7 +430,9 @@ public final class ListenService extends Service {
         if (lock != activity) return;
         activity.empty();
         lock = null;
-        if (mode != Mode.ASLEEP) show(usingPhone);
+        if (mode == Mode.ASLEEP) return;
+        if (getSystemService(KeyguardManager.class).isKeyguardLocked()) stopNow(); // never there unseen
+        else show(usingPhone);
     }
 
     private void hide() {

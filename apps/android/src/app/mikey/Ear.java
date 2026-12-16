@@ -219,7 +219,7 @@ final class Ear extends Thread {
         return b.array();
     }
 
-    static byte[] wav(byte[] sound) {
+    private static byte[] wav(byte[] sound) {
         return ByteBuffer.allocate(44 + sound.length).order(ByteOrder.LITTLE_ENDIAN)
             .put("RIFF".getBytes()).putInt(36 + sound.length).put("WAVEfmt ".getBytes()).putInt(16)
             .putShort((short) 1).putShort((short) 1).putInt(RATE).putInt(RATE * 2)

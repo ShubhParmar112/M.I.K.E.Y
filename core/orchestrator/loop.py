@@ -28,7 +28,7 @@ from core.models.degeneration import unsupported_answer
 from core.models.gateway import ChatMessage, ModelGateway, RoutingMeta
 from core.mcp.collapse import is_mcp_tool
 from core.mcp.manager import MCPManager, resolve_server
-from core.orchestrator.brains import Router
+from core.orchestrator.brains import OPERATOR, Router
 from core.orchestrator.critic import Critic
 from core.orchestrator.tiering import classify_tier
 from core.policy.engine import ActionRequest, Decision, PolicyEngine
@@ -242,6 +242,13 @@ class Orchestrator:
         self._assembler = ContextAssembler(
             memory.events, memory, config.context_budget_chars
         )
+
+    def warm(self) -> None:
+        """Somebody has begun to speak or write: most of what they ask goes to the operator."""
+        self._gateway.warm(OPERATOR.system_prompt, self._tools_for(OPERATOR))
+
+    def warm_phone(self) -> None:
+        self._android.warm()
 
     async def run_turn(
         self, session_id: str, user_input: str, *, spoken_language: str = "", surface: str = ""

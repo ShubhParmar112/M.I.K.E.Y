@@ -97,6 +97,12 @@ def _ensure_server() -> None:
         _warn_if_stale()
 
 
+def _get_ready() -> None:
+    """A question is coming: what is slow to start can start now."""
+    with contextlib.suppress(httpx.HTTPError), _surface.client(timeout=30) as client:
+        client.post(f"{BASE}/v1/ready")
+
+
 def _refresh_kept_gateway() -> None:
     """The gateway the keeper runs outlives this window, so restarting `mikey jarvis` has
     to restart it too, or changed code would never be picked up."""
@@ -1166,6 +1172,7 @@ def voice(
             if said.woke and not awake:
                 awake = True
                 last_turn = time.monotonic()
+                threading.Thread(target=_get_ready, daemon=True).start()
             if said.decision is Decision.WAKE:
                 # Called by name with nothing asked. Answering out loud matters:
                 # otherwise there is no way to tell whether it heard you, and you

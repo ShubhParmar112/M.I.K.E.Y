@@ -127,3 +127,25 @@ def test_voice_off_is_said_plainly(client: TestClient, monkeypatch: pytest.Monke
 
     monkeypatch.setattr(synth, "make_synth", lambda kind, name="": None)
     assert client.post("/v1/voice/say", json={"text": "hi"}).status_code == 503
+
+
+def test_with_the_phone_app_paired_it_is_ready_to_hear_from_the_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from core.events.store import EventStore
+    from core.gateway.devices import DeviceRegistry
+    from core.storage.db import Database
+
+    loaded = threading.Event()
+    monkeypatch.setenv("MIKEY_HOME", str(tmp_path))
+    monkeypatch.setenv("MIKEY_PROACTIVE", "0")
+    monkeypatch.setattr(listen.WhisperTranscriber, "load", lambda self: loaded.set())
+    config = Config()
+    config.ensure_dirs()
+    DeviceRegistry(EventStore(Database(config.db_path)), config.device_id).enrol("android-app")
+    with TestClient(create_app(config)) as c:
+        assert loaded.wait(5)
+        c.headers["Authorization"] = f"Bearer {read_token(config)}"
+        assert c.post("/v1/ready?voice=true").json() == {"ok": True}

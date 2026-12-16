@@ -218,6 +218,12 @@ class ModelGateway:
     def fallback_provider(self) -> str | None:
         return ", ".join(f.name for f in self._fallbacks) or None
 
+    def warm(self, base: str, tools: list[dict[str, Any]]) -> None:
+        """A question to this brain is coming. `base` is the part of its system prompt that
+        is always the same. Adapters that take long to start can start now."""
+        if warm := getattr(self._adapter, "warm", None):
+            warm(base, tools)
+
     async def complete(
         self,
         system: str,

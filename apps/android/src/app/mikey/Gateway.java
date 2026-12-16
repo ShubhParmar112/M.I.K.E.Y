@@ -54,6 +54,11 @@ final class Gateway {
 
     private static byte[] bytes(JSONObject o) { return o.toString().getBytes(StandardCharsets.UTF_8); }
 
+    /** Somebody is about to ask something: what is slow to start on the computer starts now. */
+    void ready() throws IOException {
+        all(post("/v1/ready?voice=true&phone=true", "application/json", new byte[0], 60_000).getInputStream());
+    }
+
     /** What was said, as {text, language}. */
     JSONObject hear(byte[] wav) throws IOException, JSONException {
         return new JSONObject(new String(all(post("/v1/voice/hear", "audio/wav", wav, 60_000).getInputStream()), StandardCharsets.UTF_8));

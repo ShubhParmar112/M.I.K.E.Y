@@ -268,6 +268,7 @@ class Android:
         self._seen: Screen | None = None
         self._using = ""
         self._reader: _Reader | None = None
+        self._reading = threading.Lock()
         self._zoom = 1.0  # how much bigger the screen is than its picture
         self.picture = b""  # what the last action showed, when there was nothing to read
 
@@ -355,6 +356,17 @@ class Android:
 
     def _quick(self) -> str:
         """The screen from the reader that stays running. "" when it cannot be used."""
+        with self._reading:
+            return self._read_quickly()
+
+    def warm(self) -> None:
+        """He is being spoken to from this phone: its reader takes five seconds to start."""
+        try:
+            self._quick()
+        except (PhoneError, OSError):
+            pass  # said when it is needed
+
+    def _read_quickly(self) -> str:
         for _ in range(2):  # it stops by itself after two idle minutes, so start it again once
             if self._reader is None:
                 self._using = self._using or self.serial()
@@ -371,9 +383,12 @@ class Android:
         dump = "/data/local/tmp/mikey.xml"
         # Removed first, so a failed look can never show the screen before it.
         command = f"rm -f {dump}; uiautomator dump {dump} >/dev/null 2>&1; cat {dump} 2>/dev/null; rm -f {dump}; {_FRONT}"
-        for left in (2, 1, 0):
+        for left in (4, 3, 2, 1, 0):
             try:
                 self._seen = read_screen(self._quick() or self._shell(command))
+                if self._seen.app == OWN_APP and left:
+                    time.sleep(0.6)  # his own face, about to step aside now that he has work here
+                    continue
                 return self._seen
             except (PhoneError, ET.ParseError) as exc:
                 if not left or (isinstance(exc, PhoneError) and "would not say" not in str(exc)):

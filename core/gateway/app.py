@@ -10,6 +10,7 @@ which stopped working the moment a phone needed to reach it. See
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import subprocess
 import threading
 import time
@@ -766,6 +767,26 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
 
     phone_ears: dict[str, Any] = {}  # Whisper and the voice, loaded when a phone first needs them
 
+    def ears() -> Any:
+        from core.voice import listen
+
+        if "t" not in phone_ears:
+            phone_ears["t"] = listen.WhisperTranscriber(
+                config.stt_model, language=config.stt_language, written=config.written_language
+            )
+        return phone_ears["t"]
+
+    @app.post("/v1/ready")
+    def get_ready(voice: bool = False, phone: bool = False) -> dict[str, bool]:
+        """Somebody has begun to speak or write, so what is slow to start is started now."""
+        orch.warm()
+        if phone:
+            threading.Thread(target=orch.warm_phone, daemon=True).start()
+        if voice:
+            with contextlib.suppress(Exception):  # said when there is something to hear
+                ears().load()
+        return {"ok": True}
+
     @app.post("/v1/voice/hear")
     async def hear_recording(request: Request) -> dict[str, str]:
         """What a phone recorded, as text, worked out on this computer: the phone's own
@@ -778,12 +799,8 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
             raise HTTPException(422, "no recording")
         if len(data) > MAX_RECORDING_BYTES:
             raise HTTPException(413, "recording too long")
-        if "t" not in phone_ears:
-            phone_ears["t"] = listen.WhisperTranscriber(
-                config.stt_model, language=config.stt_language, written=config.written_language
-            )
         try:
-            heard = await asyncio.to_thread(listen.transcribe_recording, phone_ears["t"], data)
+            heard = await asyncio.to_thread(listen.transcribe_recording, ears(), data)
         except listen.MicrophoneUnavailable as exc:
             raise HTTPException(503, str(exc)) from exc
         except Exception as exc:  # noqa: BLE001 — a clip the decoder cannot read
@@ -905,6 +922,13 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
 
     @app.on_event("startup")
     async def start_sentinel() -> None:
+        if any(d.name == "android-app" for d in devices.devices()):
+            # It calls by voice at any time, and the first time should not be the slow one.
+            def early() -> None:
+                with contextlib.suppress(Exception):
+                    ears().load()
+
+            threading.Thread(target=early, daemon=True).start()
         async def watch_loop() -> None:
             # Looking is cheap (a few indexed reads) and costs no model call, so the
             # interval is set by how stale a warning may be, not by expense.

@@ -1,10 +1,84 @@
-<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<style>html, body { margin: 0; height: 100%; background: transparent; overflow: hidden } canvas { display: block; width: 100vmin; height: 100vmin; margin: auto }</style>
-<canvas id="light"></canvas>
-<!-- reactor.js is the one from apps/web, put here by build.py, so the two never look different. -->
-<script src="reactor.js"></script>
-<script>
-  const light = reactor(document.getElementById("light"), () => {});
-  light?.start();
-  function show(state, level) { light?.set(state, level); }
-</script>
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, viewport-fit=cover">
+<title>Mikey</title>
+<!-- style.css and reactor.js are the ones from apps/web, put here by build.py: the same room on every screen. -->
+<link rel="stylesheet" href="style.css">
+<style>
+  html, body { height: 100%; overflow: hidden; user-select: none; -webkit-tap-highlight-color: transparent; }
+  body { display: block; opacity: 0; transition: opacity 260ms ease-out, --light 900ms; }
+  body.up { opacity: 1; }
+  #voice { height: 100%; padding: 0 24px; }
+  .stage { height: 100%; min-height: 0; padding: 40px 0 44px; }
+  /* Said again without dvh, :has and color-mix, which the WebView of an older phone does not know. */
+  body[data-view="voice"] {
+    background-color: #050608;
+    background-image:
+      radial-gradient(circle 62vmin at 50% 40%, var(--light), transparent),
+      radial-gradient(130vmax 85vmax at 50% 34%, var(--wash), transparent 68%);
+  }
+  #voice-said { font-size: 34px; line-height: 1.2; }
+  #voice-said.some { font-size: 24px; line-height: 1.35; }
+  #voice-said.long { max-height: 34vh; font-size: 19px; }
+  .reactor { width: 100vw; width: min(100vw, 50vh); margin: auto 0 0; transform: scale(0.94); transition: transform 700ms cubic-bezier(0.22, 1, 0.36, 1), width 400ms ease-out; }
+  .wordy .reactor { width: min(92vw, 38vh); }
+  .up .reactor { transform: none; }
+  #hint { color: var(--muted); font-size: 14px; }
+  /* Room for the question that needs a finger, which the app draws below this. */
+  .asking .stage { height: 56%; padding-bottom: 0; }
+  .asking .reactor { width: min(80vw, 32vh); }
+  .asking :is(#hint, #voice-said) { display: none; }
+  /* Only the light, while he uses the phone himself. */
+  body.small[data-view="voice"] { background: none; }
+  .small #voice, .small .stage { padding: 0; }
+  /* On its own dark disc, or a bright app washes it out. */
+  .small .reactor { width: 100vmin; margin: 0; border-radius: 50%; background: radial-gradient(circle closest-side, #050608 94%, transparent 96%); }
+  .small .stage > :not(.reactor) { display: none; }
+</style>
+<body data-view="voice">
+  <section id="voice" data-state="listening">
+    <div class="stage">
+      <div class="reactor"><canvas id="reactor"></canvas></div>
+      <p id="voice-state"></p>
+      <div class="words">
+        <p id="voice-heard" class="muted"></p>
+        <p id="voice-said" class="text"></p>
+      </div>
+      <p id="hint">Tap anywhere to stop</p>
+    </div>
+  </section>
+  <script src="reactor.js"></script>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const light = reactor($("reactor"), (yes) => $("voice").classList.toggle("no-light", !yes), 820);
+    if (!light) $("voice").classList.add("no-light");
+    light?.start();
+    const ROOM = { listening: "34, 98, 240", speaking: "24, 150, 205", hearing: "226, 122, 40", thinking: "226, 122, 40" };
+    function show(state, level) {
+      if ($("voice").dataset.state !== state || !document.body.style.getPropertyValue("--light")) {
+        $("voice").dataset.state = state;
+        const bright = ROOM[state] ? (ROOM[state].startsWith("226") ? 0.18 : 0.26) : 0;
+        document.body.style.setProperty("--light", `rgba(${ROOM[state] ?? "0, 0, 0"}, ${bright})`);
+        document.body.style.setProperty("--wash", `rgba(${ROOM[state] ?? "0, 0, 0"}, ${bright * 0.38})`);
+      }
+      light?.set(state, level);
+    }
+    function put(id, text) { if ($(id).textContent !== text) $(id).textContent = text; }
+    function words(state, heard, said) {
+      put("voice-state", state);
+      put("voice-heard", heard);
+      put("voice-said", said);
+      $("voice-said").classList.toggle("some", said.length > 40 && said.length <= 110);
+      $("voice-said").classList.toggle("long", said.length > 110);
+      document.body.classList.toggle("wordy", said.length > 110);
+    }
+    function shape(up, small, asking) {
+      const is = document.body.classList;
+      is.toggle("up", up);
+      is.toggle("small", small);
+      is.toggle("asking", asking);
+    }
+  </script>
+</body>
+</html>

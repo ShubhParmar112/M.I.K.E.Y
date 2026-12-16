@@ -26,6 +26,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from core.voice import gpu
 from core.voice.language import SPOKEN_LANGUAGES
 
 SAMPLE_RATE = 16_000  # what Whisper expects; resampling later would only lose fidelity
@@ -132,6 +133,7 @@ class WhisperTranscriber:
         # natural — the same conservative direction `heard_language` takes.
         self._default_language = written if written in SPOKEN_LANGUAGES else "en"
         self._model: Any = None
+        self._on_card = False
         self._lock = threading.Lock()
 
     @property
@@ -150,6 +152,14 @@ class WhisperTranscriber:
                 raise MicrophoneUnavailable(
                     "faster-whisper is not installed (uv sync --extra voice)"
                 ) from exc
+            if gpu.ready():
+                try:
+                    # Not half precision: on small NVIDIA cards (MX450) it hears nothing at all.
+                    self._model = WhisperModel(self._model_name, device="cuda", compute_type="int8_float32")
+                    self._on_card = True
+                    return
+                except (RuntimeError, ValueError):
+                    pass  # its memory is taken, by the local model perhaps
             self._model = WhisperModel(
                 self._model_name, device="cpu", compute_type=self._compute_type
             )
@@ -184,6 +194,20 @@ class WhisperTranscriber:
         return best, best_p
 
     def transcribe(self, audio: Any) -> Transcript:
+        try:
+            return self._transcribe(audio)
+        except RuntimeError:
+            if not self._on_card:
+                raise
+            # The card gave out, which a full one does halfway. The processor does not.
+            with self._lock:
+                from faster_whisper import WhisperModel
+
+                self._model = WhisperModel(self._model_name, device="cpu", compute_type=self._compute_type)
+                self._on_card = False
+            return self._transcribe(audio)
+
+    def _transcribe(self, audio: Any) -> Transcript:
         self.load()
         assert self._model is not None
         language, confidence = self._choose_language(audio)
@@ -194,6 +218,9 @@ class WhisperTranscriber:
             # Always pinned now, never left to auto: see `_choose_language`.
             "language": language,
             "initial_prompt": self._prompt or None,
+            # Whisper always works through thirty seconds. Given only what there is, the
+            # words were the same on six clips and came in half the time.
+            "chunk_length": min(30, len(audio.flatten()) // SAMPLE_RATE + 2),
         }
         try:
             segments, info = self._model.transcribe(audio.flatten(), **options)

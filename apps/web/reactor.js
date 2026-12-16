@@ -11,14 +11,14 @@ const STEP_MS = 80; // one bar, so the rim holds about ten seconds
 // What each state looks like: the light of the reactor, the colour it is paired with,
 // how fast it turns, how bright it burns, and how much of it is the sweep that says work
 // is going on.
-const WORK = { color: [1.0, 0.66, 0.2], pair: [1.0, 0.25, 0.42], spin: 0.4, glow: 1.35, busy: 1 };
+const WORK = { color: [1.0, 0.62, 0.26], pair: [1.0, 0.42, 0.2], spin: 0.4, glow: 1.2, busy: 1 };
 const LOOKS = {
   off: { color: [0.36, 0.41, 0.49], pair: [0.3, 0.32, 0.4], spin: 0.0, glow: 0.12, busy: 0 },
   asleep: { color: [0.26, 0.42, 0.66], pair: [0.3, 0.32, 0.5], spin: 0.0, glow: 0.2, busy: 0 },
-  listening: { color: [0.12, 0.6, 1.0], pair: [0.62, 0.32, 1.0], spin: 0.16, glow: 1.5, busy: 0 },
+  listening: { color: [0.14, 0.52, 1.0], pair: [0.36, 0.46, 1.0], spin: 0.16, glow: 1.3, busy: 0 },
   hearing: WORK,
   thinking: WORK,
-  speaking: { color: [0.08, 0.78, 1.0], pair: [0.15, 1.0, 0.62], spin: 0.24, glow: 1.65, busy: 0 },
+  speaking: { color: [0.16, 0.74, 0.96], pair: [0.5, 0.9, 1.0], spin: 0.24, glow: 1.35, busy: 0 },
 };
 
 const VERTEX = "attribute vec2 a; varying vec2 p; void main() { p = a; gl_Position = vec4(a, 0.0, 1.0); }";
@@ -112,7 +112,7 @@ void main() {
   float chase = fract(a - sweep);
   float work = mix(1.0, 0.4 + 1.7 * pow(chase, 4.0) * smoothstep(1.0, 0.93, chase), busy);
   float lit = smoothstep(a - 0.03, a + 0.03, open * 1.06 - 0.03) * mix(smoothstep(0.0, 0.06, a), 1.0, open);
-  float back = exp(-abs(r - 0.46) * (r < 0.46 ? 18.0 : 6.0)) * (0.85 + 0.5 * level) + line(r - 0.66, 0.006) * 0.7;
+  float back = exp(-abs(r - 0.46) * (r < 0.46 ? 18.0 : 6.0)) * (0.5 + 0.4 * level) + line(r - 0.66, 0.005) * 0.6;
   // The floor of the chamber: fine rings and spokes, just visible.
   back += (line(r - 0.2, 0.0012) + line(r - 0.3, 0.0012) + smoothstep(0.0022, 0.0, abs(fract(a * 20.0) - 0.5) / 20.0 * TAU * r) * step(0.2, r)) * step(r, 0.4) * 0.16;
   rgb += mix(color, pair, smoothstep(0.5, 0.72, r) * 0.6) * back * work * lit * power * clear * step(r, 0.755);
@@ -124,7 +124,7 @@ void main() {
   work = mix(1.0, 0.35 + 1.7 * pow(chase, 4.0) * smoothstep(1.0, 0.93, chase), busy);
   lit = smoothstep(a - 0.03, a + 0.03, open * 1.06 - 0.03) * mix(smoothstep(0.0, 0.06, a), 1.0, open);
   float d = r - 0.442;
-  rgb += (hot * line(d, 0.0075) + color * (bloom(d, 0.02 + 0.012 * level) * 0.8 + bloom(d, 0.075 + 0.05 * level) * 0.3)) * work * lit * power;
+  rgb += (hot * line(d, 0.0075) + color * (bloom(d, 0.02 + 0.012 * level) * 0.8 + bloom(d, 0.075 + 0.05 * level) * 0.2)) * work * lit * power;
   rgb += color * line(r - 0.405, 0.0016) * 0.35 * step(fract(a * 3.0 + turn * 0.4), 0.8) * lit * power;
 
   // The recording, on the same plane.
@@ -150,10 +150,10 @@ void main() {
   // Left, the battery. Right, how loud it is.
   float left = (a - 0.60) / 0.30, right = (0.40 - a) / 0.30;
   float cut = step(0.18, fract(a * 100.0));
-  vec3 charge = battery < 0.2 ? vec3(1.0, 0.28, 0.25) : vec3(0.2, 0.95, 0.5);
+  vec3 charge = battery < 0.2 ? vec3(1.0, 0.28, 0.25) : mix(color, vec3(1.0), 0.45);
   float gauge = inside(abs(r - 1.112) - 0.014) * cut;
-  dials += step(0.0, left) * step(left, 1.0) * gauge * step(0.0, battery) * mix(vec3(0.09, 0.11, 0.14), charge * 0.62, step(left, battery));
-  dials += step(0.0, right) * step(right, 1.0) * gauge * mix(vec3(0.09, 0.11, 0.14), mix(color, pair, right) * 0.85, step(right, level));
+  dials += step(0.0, left) * step(left, 1.0) * gauge * step(0.0, battery) * mix(vec3(0.09, 0.11, 0.14), charge * 0.42, step(left, battery));
+  dials += step(0.0, right) * step(right, 1.0) * gauge * mix(vec3(0.09, 0.11, 0.14), mix(color, vec3(1.0), 0.2) * 0.7, step(right, level));
   // Two broken rings turning against each other outside everything.
   float b = fract(a + turn * 0.05), c = fract(a - turn * 0.08);
   dials += color * line(r - 1.158, 0.0018) * step(fract(b * 4.0), 0.72) * 0.45;
@@ -164,19 +164,19 @@ void main() {
   beam = pow(beam, 7.0) * smoothstep(1.0, 0.94, beam);
   vec2 u = q / max(r, 0.01);
   float haze = noise(u * 2.2 + turn * 0.15) * noise(u * 4.7 - turn * 0.2 + r * 5.0);
-  dials += mix(color, pair, noise(u * 1.4 + 9.0)) * ringed * (haze * 0.42 + beam * 0.2 + 0.03) * (0.6 + 0.8 * level);
+  dials += mix(color, pair, noise(u * 1.4 + 9.0)) * ringed * (haze * 0.15 + beam * 0.1 + 0.012) * (0.6 + 0.8 * level);
   vec2 cell = vec2(a * 80.0, r * 22.0 - turn * 0.9), id = vec2(mod(floor(cell.x), 80.0), floor(cell.y));
   vec2 inner = fract(cell) - 0.2 - 0.6 * vec2(hash(id), hash(id + 7.0));
-  float spark = bloom(length(inner * vec2(TAU * r / 80.0, 1.0 / 22.0)), 0.0032 + 0.003 * hash(id + 3.0)) * step(0.72, hash(id + 11.0));
-  dials += mix(mix(color, pair, step(0.5, hash(id + 5.0))), vec3(1.0), 0.3) * spark * ringed * (0.7 + 0.9 * beam + level);
+  float spark = bloom(length(inner * vec2(TAU * r / 80.0, 1.0 / 22.0)), 0.0032 + 0.003 * hash(id + 3.0)) * step(0.88, hash(id + 11.0));
+  dials += mix(mix(color, pair, step(0.5, hash(id + 5.0))), vec3(1.0), 0.3) * spark * ringed * (0.45 + 0.7 * beam + 0.5 * level);
   // Gold, and colour that changes round the ring like an oil film.
   float film = 0.5 + 0.5 * sin(a * TAU * 2.0 + turn * 0.8);
   dials += GOLD * line(r - 1.012, 0.0014) * 0.5;
-  dials += mix(mix(color, pair, film), GOLD, pow(1.0 - film, 3.0) * 0.8) * (line(r - 1.2, 0.003) * 0.7 + bloom(r - 1.2, 0.016) * 0.22);
+  dials += mix(mix(color, pair, film), GOLD, pow(1.0 - film, 3.0) * 0.8) * (line(r - 1.2, 0.003) * 0.5 + bloom(r - 1.2, 0.014) * 0.1);
   // Light thrown out through the gaps between the coils.
   float shaft = pow(0.5 + 0.5 * cos(a * COILS * TAU), 5.0) * (0.75 + 0.25 * sin(a * TAU * 3.0 + turn));
-  dials += mix(color, pair, smoothstep(0.75, 1.2, r)) * shaft * smoothstep(0.75, 0.79, r) * exp(-(r - 0.76) * 3.4) * (0.5 + 0.55 * level);
-  dials += color * smoothstep(0.75, 0.78, r) * exp(-(r - 0.75) * 5.0) * 0.34;
+  dials += mix(color, pair, smoothstep(0.75, 1.2, r)) * shaft * smoothstep(0.75, 0.79, r) * exp(-(r - 0.76) * 5.5) * (0.12 + 0.3 * level);
+  dials += color * smoothstep(0.75, 0.78, r) * exp(-(r - 0.75) * 6.0) * 0.22;
   rgb += dials * lit * power * lively;
 
   // The atom. Seen straight on from its own centre, which leans with the rest.
@@ -246,7 +246,7 @@ void main() {
 
 /** Start drawing on a canvas. Returns null where the browser has no WebGL. `working` is
  *  told when the graphics card drops the picture (sleep, a driver update) and when it is back. */
-export function reactor(canvas, working) {
+export function reactor(canvas, working, most = 1100) {
   const gl = canvas.getContext("webgl", { alpha: true, premultipliedAlpha: true, antialias: false });
   if (!gl) return null;
 
@@ -314,7 +314,7 @@ export function reactor(canvas, working) {
     }
 
     // Past this many pixels a laptop's own graphics would have to work for it.
-    const size = Math.round(Math.min(canvas.clientWidth * devicePixelRatio, 1100));
+    const size = Math.round(Math.min(canvas.clientWidth * devicePixelRatio, most));
     if (canvas.width !== size) canvas.width = canvas.height = size;
     gl.viewport(0, 0, size, size);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, BARS, 1, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, bars);

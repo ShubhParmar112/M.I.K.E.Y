@@ -68,7 +68,7 @@ def test_no_other_app_can_point_it_at_another_computer() -> None:
 def test_the_light_is_still_the_web_pages_own() -> None:
     """build.py turns the module into a plain script by dropping `export`."""
     light = (Path(__file__).parents[1] / "apps/web/reactor.js").read_text("utf-8")
-    assert re.findall(r"^(?:import|export).*", light, flags=re.M) == ["export function reactor(canvas, working) {"]
+    assert re.findall(r"^(?:import|export).*", light, flags=re.M) == ["export function reactor(canvas, working, most = 1100) {"]
 
 
 def test_the_icon_is_the_one_the_web_app_has() -> None:

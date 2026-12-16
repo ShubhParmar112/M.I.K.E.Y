@@ -102,7 +102,8 @@ def build() -> Path:
     # The light is the web page's own, as a plain script: a page inside an app has no modules.
     light = (ROOT / "apps/web/reactor.js").read_text("utf-8")
     (assets / "reactor.js").write_text(re.sub(r"^export ", "", light, flags=re.M), encoding="utf-8")
-    shutil.copy(HERE / "assets/face.html", assets)
+    for page in (HERE / "assets/face.html", ROOT / "apps/web/style.css"):
+        shutil.copy(page, assets)
     with zipfile.ZipFile(model) as z:
         for entry in z.infolist():
             inside = Path(*Path(entry.filename).parts[1:])

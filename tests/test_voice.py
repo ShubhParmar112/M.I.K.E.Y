@@ -880,6 +880,9 @@ def test_a_cough_is_too_short_to_transcribe() -> None:
 
 
 class _Audio:
+    def __len__(self) -> int:
+        return 16_000 * 3
+
     def flatten(self) -> object:
         return self
 
