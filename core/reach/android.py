@@ -49,7 +49,8 @@ _FINAL = (
     r"send|post|publish|share|submit|pay|buy|purchase|order|checkout|book|donate|transfer|withdraw|"
     r"subscribe|call|dial|answer|delete|remove|erase|clear (?:all|chat|data|history|storage)|reset|uninstall|install|update|format|"
     r"confirm|ok|okay|yes|accept|agree|allow|while using the app|only this time|log ?out|sign ?out|"
-    r"block|report|leave|unfriend|unfollow|discard|deactivate|turn off|place order|proceed"
+    r"block|report|leave|unfriend|unfollow|discard|deactivate|turn off|place order|proceed|"
+    r"don'?t save|shut ?down|restart|empty|eject|run|push|commit|merge"
 )
 _FINAL_FIRST = re.compile(rf"(?:{_FINAL})\b", re.I)
 _FINAL_ANY = re.compile(rf"\b(?:{_FINAL})\b", re.I)
@@ -247,6 +248,18 @@ class _Reader:
         self._run.kill()
 
 
+def as_named(item: Item, args: dict[str, Any]) -> Item:
+    """The thing with that number, if it is also called what the model says it is. It once
+    gave Eight's number for Seven, twice."""
+    said, label = (re.sub(r"[\W_]+", "", str(t)).casefold() for t in (args.get("named", ""), item.label or item.name))
+    if said and label and said not in label and label not in said:
+        raise PhoneError(
+            f"[{args.get('on')}] is '{item.label or item.name}', not '{args['named']}', so nothing was pressed: "
+            "find its number on the latest screen"
+        )
+    return item
+
+
 class Android:
     def __init__(self, home: Path) -> None:
         self._saved = home / "android-phone.txt"  # where it answers without a cable
@@ -434,6 +447,7 @@ class Android:
             item = self._item(screen, args.get("on"))
             if item is None:
                 raise PhoneError(f"there is nothing numbered {args.get('on')} there. {self.look().text()}")
+            item = as_named(item, args)
             final = is_final(item, screen.app)
             pressed = item.label or item.name or "an unlabelled button"
         else:

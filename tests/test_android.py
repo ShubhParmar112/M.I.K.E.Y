@@ -120,6 +120,14 @@ def test_the_model_cannot_describe_a_press_as_harmless(phone: Phone, tmp_path: P
     assert (judged["presses"], judged["typed"]) == ("Send", "I'll be late") and "Rahul" in judged["screen"]
 
 
+def test_a_number_has_to_match_its_name(phone: Phone, tmp_path: Path) -> None:
+    phone.at = "chats"
+    it = Android(tmp_path)
+    assert it.judged({"action": "tap", "on": 1, "named": "Rahul"})["action"] == "tap"
+    with pytest.raises(PhoneError, match="not 'Priya'"):
+        it.judged({"action": "tap", "on": 1, "named": "Priya"})
+
+
 def test_nothing_is_pressed_once_the_screen_has_changed(phone: Phone, tmp_path: Path) -> None:
     phone.at, phone.box = "chat", "yes"
     it = Android(tmp_path)

@@ -377,6 +377,18 @@ answering, like the computer's `screen` tool.
 What it does not do: work while this computer is off, or finish a reply after the
 page is closed. A reply cut off that way is stopped and says so.
 
+**Any window on this computer.** The same works here: "in Chrome, add the blue one to the
+basket" or "turn on dark mode in Settings". MIKEY reads a window with a number on each thing
+that can be pressed, or gets a picture of it, and clicks with your mouse, so leave the mouse
+alone while he works (`core/reach/laptop.py`).
+
+Some places he never reads, clicks or types in, asked or not: banking, payment and trading
+sites and apps, also when they are a box inside another page; password managers and the
+browser's saved passwords; signing in; Windows Security; and his own page, where he could
+approve himself. He can still `open` them for you. Banks are recognised by name, in
+`_MONEY_SITE` there: add yours if he does not know it. A browser page whose address he cannot
+tell is left alone too. Windows only, and apps running as administrator refuse his clicks.
+
 ## Reach: real projects, not just the sandbox
 
 ### What asks and what does not
@@ -389,7 +401,7 @@ in to included. None of that asks first.
 |---|---|
 | reading, creating and changing files (`.docx` and `.pptx` too), reading a web page | running a command |
 | opening apps, sites and files | `git commit` and `git push` |
-| typing into an app or a website, reading the screen | pressing Enter to send or submit |
+| reading, clicking, scrolling and typing in any window | a click or Enter that cannot be undone: send, pay, order, delete, a button with no name |
 | looking at a repository | forgetting a memory, a plugin's new action |
 
 **Files it can read**: PDF, Word, Excel, PowerPoint, EPUB, Jupyter notebooks, plain text and

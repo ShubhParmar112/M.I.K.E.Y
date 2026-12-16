@@ -91,8 +91,15 @@ ACTION_RULES: dict[str, dict[str, Decision]] = {
         "commit": Decision.ASK,
         "push": Decision.ASK,
     },
-    # `send` is the Enter that posts a message or submits a form: nobody can take it back.
-    "screen": {"read": Decision.ALLOW, "type": Decision.ALLOW, "send": Decision.ASK},
+    # `send` is the Enter or the click nobody can take back; core/reach/laptop.py decides
+    # which those are, not the model, and refuses banks and passwords outright.
+    "screen": {
+        **dict.fromkeys(
+            ("read", "type", "look", "see", "click", "double", "right", "drag", "scroll", "enter", "escape"),
+            Decision.ALLOW,
+        ),
+        "send": Decision.ASK,
+    },
     # The Android phone he uses by himself. `send` is any press that cannot be taken back;
     # core/reach/android.py decides which those are, not the model.
     "android": {
@@ -294,8 +301,8 @@ class PolicyEngine:
             # goes for a plugin: approving `playwright:navigate` once is not
             # consent to `playwright:click` for the rest of the session.
             named = f"{req.tool}:{str(req.args.get('action', '')).strip().lower()}"
-            if req.tool == "android":  # "Send" to one person does not cover "Pay", or another chat
-                named += "".join(f":{req.args.get(k, '')}" for k in ("app", "presses", "screen"))
+            if req.tool in ("android", "screen"):  # "Send" to one person does not cover another, or "Pay"
+                named += "".join(f":{req.args.get(k, '')}" for k in ("app", "window", "presses", "screen"))
             return named
         return req.tool
 

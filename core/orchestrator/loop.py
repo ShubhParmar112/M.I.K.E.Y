@@ -34,7 +34,9 @@ from core.orchestrator.tiering import classify_tier
 from core.policy.engine import ActionRequest, Decision, PolicyEngine
 from core.policy.preview import PREVIEWABLE, Preview, Previewer
 from core.reach import files
+from core.reach import laptop as laptop_module
 from core.reach.android import Android, PhoneError
+from core.reach.laptop import Laptop
 from core.reach.phone import APPS
 from core.reach.projects import ProjectRegistry
 from core.reflex.reflex import TOOL as REFLEX_TOOL
@@ -234,6 +236,7 @@ class Orchestrator:
         # Requests answered at once, without a model. None sends everything to one.
         self._reflex = reflex
         self._android = Android(config.home)
+        self._laptop = Laptop(config.port)
         self._part_chars = FILE_PART_CHARS.get(config.provider, TOOL_RESULT_BUDGET_CHARS - 1_000)
         self._previewer = Previewer(executor, memory, projects)
         self._assembler = ContextAssembler(
@@ -358,7 +361,10 @@ class Orchestrator:
         auto_denies = 0
 
         steps = MAX_STEPS
-        phone_screen = -1  # where in `messages` the Android phone's last screen is
+        # Where in `messages` the last screen of the phone, and of this computer, is.
+        last_screen = {"android": -1, "screen": -1}
+        if any(t["name"] == "screen" for t in brain_tools):
+            await asyncio.to_thread(self._laptop.begin)
         for step in range(PHONE_STEPS):
             if step >= steps:
                 break
@@ -461,18 +467,18 @@ class Orchestrator:
                     )
                     continue
 
-                if tc.name == "android":
+                if tc.name in last_screen:
                     steps = PHONE_STEPS
                     wrong = ""
-                    if phone_moved:
+                    pressing = tc.name == "android" or "on" in tc.arguments or "x" in tc.arguments
+                    if phone_moved and pressing:
                         # Its numbers were for the screen before the last press.
-                        wrong = "one action at a time on the phone: read the new screen first"
+                        wrong = "one action at a time: read the new screen first"
                     else:
+                        hands = self._android if tc.name == "android" else self._laptop
                         try:
-                            tc = replace(tc, arguments=await asyncio.to_thread(
-                                self._android.judged, tc.arguments
-                            ))
-                        except PhoneError as exc:
+                            tc = replace(tc, arguments=await asyncio.to_thread(hands.judged, tc.arguments))
+                        except (PhoneError, OSError, RuntimeError) as exc:
                             wrong = str(exc)
                     phone_moved = True
                     if wrong:
@@ -721,19 +727,20 @@ class Orchestrator:
                         picture=picture,
                     )
                 )
-                if tc.name == "android" and "On the Android phone now" in result_text:
-                    if phone_screen >= 0:
+                now_says = laptop_module.NOW if tc.name == "screen" else "On the Android phone now"
+                if tc.name in last_screen and now_says in result_text:
+                    if last_screen[tc.name] >= 0:
                         # What it said is kept, or he goes back to read it again and again.
                         # Its numbers are not: they belong to buttons that are gone.
-                        old = messages[phone_screen]
+                        old = messages[last_screen[tc.name]]
                         said = old.text.partition("\n(a picture of it is attached")[0].replace(
-                            "On the Android phone now", "An earlier screen"
+                            now_says, "An earlier screen"
                         )
-                        messages[phone_screen] = replace(
+                        messages[last_screen[tc.name]] = replace(
                             old, text=re.sub(r"^\[\d+\] ", "- ", said, flags=re.M)[:OLD_SCREEN_CHARS],
                             picture=b"",
                         )
-                    phone_screen = len(messages) - 1
+                    last_screen[tc.name] = len(messages) - 1
 
         yield StreamEvent(
             "error",
@@ -1292,6 +1299,13 @@ class Orchestrator:
 
         action = str(args.get("action", "")).lower()
         app, text = str(args.get("app", "")).strip(), str(args.get("text", ""))
+        if "how" in args or action not in ("type", "read") or args.get("on") is not None:
+            # Tainted, like the phone: a window shows what other people wrote.
+            try:
+                done = self._laptop.do(args)
+                return ExecResult(True, done, True, picture=self._laptop.picture)
+            except (PhoneError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                return ExecResult(False, str(exc), True)
         if action == "type" and not text:
             return ExecResult(False, "type needs a 'text'.", False)
         try:
@@ -1310,17 +1324,19 @@ class Orchestrator:
                 return ExecResult(False, window, False)
             if window is None:
                 return ExecResult(False, f"no window for '{app or 'that'}' is open.", False)
+            if action == "type" and window.program in screen._RUNS and self._approvals.pending():
+                return ExecResult(False, "something is waiting for their approval there.", False)
+            self._laptop.guard(window)
             if action == "read":
                 shown = screen.read(window)
                 return ExecResult(bool(shown), f"{window.title}\n\n{shown}" if shown else
                                   f"{window.title} shows no text I can read.", True)
-            wrong = screen.type_text(window, text) if action == "type" else screen.press_enter(window)
+            wrong = screen.type_text(window, text)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             return ExecResult(False, f"could not do that: {exc}", False)
         if wrong:
             return ExecResult(False, wrong, False)
-        did = "typed it into" if action == "type" else "pressed Enter in"
-        return ExecResult(True, f"{did} {window.title}", False)
+        return ExecResult(True, f"typed it into {window.title}", False)
 
     def _open_for_typing(self, app: str) -> None:
         request = self._reflex.opening(app, anywhere=False) if self._reflex else None

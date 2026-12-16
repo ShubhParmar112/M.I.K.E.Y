@@ -28,7 +28,7 @@ def test_what_asks_and_what_does_not(db: Database) -> None:
         ("git", {"action": "push"}),
     ]:
         assert policy.evaluate(_req(tool, args=args)).decision is Decision.ASK, tool
-    assert policy.evaluate(_req("screen", args={"action": "click"})).decision is Decision.DENY
+    assert policy.evaluate(_req("screen", args={"action": "approve"})).decision is Decision.DENY
     assert policy.evaluate(_req("format_disk")).decision is Decision.DENY
 
 

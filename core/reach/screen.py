@@ -275,13 +275,6 @@ def wait_for(app: str, right: Callable[[Window], bool], seconds: float = 20.0) -
     return None
 
 
-def press_enter(window: Window) -> str:
-    if not bring_forward(window):
-        return f"{window.title} would not come to the front"
-    _tap(ENTER)
-    return ""
-
-
 _READ = """
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 $A=[System.Windows.Automation.AutomationElement];$T=[System.Windows.Automation.TreeScope]

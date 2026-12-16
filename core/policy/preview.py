@@ -147,7 +147,7 @@ def classify(tool: str, args: dict[str, Any]) -> Impact:
             return Impact(True, True, "writes a commit — local, and undoable with git reset")
         return Impact(False, True, "reads the repository")
     if tool == "screen" and str(args.get("action", "")).lower() == "send":
-        return Impact(True, False, "presses Enter: whatever is typed there is sent")
+        return Impact(True, False, "presses something on this computer that may not be undone")
     if tool == "android" and str(args.get("action", "")).lower() == "send":
         return Impact(True, False, "presses something on the Android phone that may not be undone")
     if tool == "open":
