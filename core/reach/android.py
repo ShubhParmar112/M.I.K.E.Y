@@ -33,6 +33,8 @@ from pathlib import Path
 from typing import Any
 
 PORT = 5555
+#: His own app there: it has the buttons that say yes to him.
+OWN_APP = "app.mikey"
 MAX_SCREEN = 5_000
 PICTURE_WIDE = 648  # as Reader.java sends it
 MAX_TEXT = 2_000
@@ -318,6 +320,14 @@ class Android:
             self._using = ""  # unplugged, or moved to another address: find it again next time
             raise
 
+    def script(self, lines: str) -> str:
+        """Commands given on standard input, for what must not be seen on a command line."""
+        done = subprocess.run(
+            [find_adb() or "adb", "-s", self._using or self.serial(), "shell", "sh"], input=lines.encode(),
+            capture_output=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return done.stdout.decode("utf-8", "replace")
+
     def about(self) -> str:
         return " ".join(self._shell("getprop ro.product.model; getprop ro.build.version.release").split())
 
@@ -430,6 +440,8 @@ class Android:
         if action not in ("tap", "hold", "drag", "enter", "send", "swipe", "type"):
             return {"action": action, **plain}
         screen = self._seen or self.look()
+        if screen.app == OWN_APP:
+            raise PhoneError("that is my own app, where they approve what I do; go `home` first")
         how = action
         if action == "send":
             how = "enter" if args.get("on") is None and "x" not in args else "drag" if "to_x" in args else "tap"

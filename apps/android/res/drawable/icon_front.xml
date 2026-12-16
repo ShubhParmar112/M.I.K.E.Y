@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The M of apps/web/icon.svg, the same size in the part of an icon that Android shows: 72 of 108. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <group android:translateX="18" android:translateY="18" android:scaleX="1.125" android:scaleY="1.125">
+        <path android:pathData="M16 46V18l16 18 16-18v28" android:strokeColor="#8AB4FF" android:strokeWidth="6"
+            android:strokeLineCap="round" android:strokeLineJoin="round" />
+    </group>
+</vector>

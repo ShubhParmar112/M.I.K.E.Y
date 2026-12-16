@@ -97,6 +97,17 @@ def _ensure_server() -> None:
         _warn_if_stale()
 
 
+def _refresh_kept_gateway() -> None:
+    """The gateway the keeper runs outlives this window, so restarting `mikey jarvis` has
+    to restart it too, or changed code would never be picked up."""
+    from apps import keeper
+
+    if keeper.running() and keeper.code_is_newer():
+        console.print("[dim]the code has changed: restarting the gateway…[/dim]")
+        if not keeper.ask(keeper.RESTART, keeper.up):
+            console.print(f"[red]the gateway did not come back[/red], see {keeper.LOG}")
+
+
 @app.command()
 def serve(
     bind: str = typer.Option(
@@ -150,12 +161,16 @@ def devices_cmd() -> None:
 @app.command("android")
 def android_cmd(
     cable: bool = typer.Option(False, help="keep using the cable; do not switch to the network"),
+    app_: bool = typer.Option(False, "--app", help='install the app that answers to "Hey Mikey" there'),
 ) -> None:
     """Connect the Android phone Mikey uses by himself. Plug it in the first time, and
     again after the phone restarts."""
     from core.reach.android import Android, PhoneError
 
     phone = Android(CONFIG.home)
+    if app_:
+        _install_android_app(phone)
+        return
     try:
         console.print(f"[green]connected:[/green] {phone.about()}")
         if not cable:
@@ -164,6 +179,28 @@ def android_cmd(
     except PhoneError as exc:
         console.print(f"[red]{exc}[/red]", highlight=False)
         raise typer.Exit(1) from None
+
+
+def _install_android_app(phone: Any) -> None:
+    from apps.android.build import build
+    from apps.android.install import APP, DEVICE, install, tailnet_url
+    from core.reach.android import PhoneError
+
+    url = tailnet_url()
+    if not url:
+        console.print("[red]Tailscale is needed[/red], so that the phone can reach this computer from anywhere")
+        raise typer.Exit(1)
+    console.print("[dim]building the app…[/dim]")
+    try:
+        apk = build()
+        console.print(f"[dim]installing it on {phone.about()}…[/dim]")
+        left = install(phone, apk, url, _devices().enrol(DEVICE)[1])
+    except (PhoneError, SystemExit) as exc:
+        console.print(f"[red]{exc}[/red]", highlight=False)
+        raise typer.Exit(1) from None
+    console.print(f'[green]installed.[/green] Say "Hey Mikey" to the phone. [dim]({APP}, connected to {url})[/dim]')
+    for what in left:
+        console.print(f"[yellow]to do on the phone:[/yellow] {what}")
 
 
 @app.command("revoke")
@@ -1186,6 +1223,7 @@ def jarvis(
     screen: bool = typer.Option(True, help="open the voice screen in your browser"),
 ) -> None:
     """Leave M.I.K.E.Y running: a briefing, then it listens for "hey mikey"."""
+    _refresh_kept_gateway()
     if screen:
         _ensure_server()
         _open_web("&voice")
@@ -1239,7 +1277,10 @@ def _startup_file() -> Path:
 def autostart(
     state: str = typer.Argument("", help="on | off (nothing: say which it is)"),
 ) -> None:
-    """Start `mikey jarvis` by itself when you log in to Windows."""
+    """Always there: from the moment you log in to Windows, `mikey jarvis` listens and the
+    gateway runs in the background, for your phones, even when its window is closed."""
+    from apps import keeper
+
     if sys.platform != "win32":
         console.print("[red]autostart only works on Windows[/red]")
         raise typer.Exit(1)
@@ -1248,17 +1289,29 @@ def autostart(
         root = Path(__file__).resolve().parents[2]
         file.write_text(
             "@echo off\r\nchcp 65001 >nul\r\n"
-            f'cd /d "{root}"\r\nstart "M.I.K.E.Y" /min uv run --no-sync mikey jarvis\r\n',
+            f'cd /d "{root}"\r\nstart "" ".venv\\Scripts\\pythonw.exe" -m apps.keeper\r\n'
+            'start "M.I.K.E.Y" /min uv run --no-sync mikey jarvis\r\n',
             encoding="utf-8", newline="",
         )
+        if not keeper.running():
+            subprocess.Popen(
+                [str(root / ".venv/Scripts/pythonw.exe"), "-m", "apps.keeper"], cwd=root,
+                creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+            )
     elif state == "off":
         file.unlink(missing_ok=True)
+        if keeper.running():
+            keeper.ask(keeper.STOP, lambda: not keeper.running())
     elif state:
         console.print("[red]say on or off[/red]")
         raise typer.Exit(1)
     console.print(
         f"[green]on[/green]: starts minimised at login [dim]({file})[/dim]"
         if file.exists() else "off: start it yourself with [bold]mikey jarvis[/bold]"
+    )
+    console.print(
+        "the gateway is kept running in the background, so your phones can always reach it"
+        if keeper.running() or state == "on" else "nothing keeps the gateway running"
     )
 
 

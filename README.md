@@ -168,7 +168,7 @@ Remembered facts are kept clean: a near-duplicate is skipped, a correction can `
 | `mikey voices [--lang xx] [--try <id>]` | Which voices it could speak with; `--try` plays a sample so you can choose by ear. |
 | `mikey jarvis` | A spoken briefing on your day, then it listens for "hey mikey". |
 | `mikey brain claude\|local` | Who does the thinking: your Claude login, or the model on this computer. |
-| `mikey autostart on\|off` | Start `mikey jarvis` by itself when you log in to Windows. |
+| `mikey autostart on\|off` | Always there: `mikey jarvis` starts when you log in to Windows, and the gateway is kept running in the background for your phones. |
 | `mikey mcp add\|list\|tools\|allow\|disable <...>` | Plugins (MCP servers) — see **Plugins** below. |
 
 ## Plugins: reaching the things it doesn't have a tool for
@@ -374,6 +374,25 @@ Limits: the phone has to
 be unlocked; he types English letters only; and what is on the screen goes to whichever model is
 answering, like the computer's `screen` tool.
 
+**"Hey Mikey" on the Android phone.** `uv run mikey android --app` builds a small app
+(`apps/android`), puts it on the phone over adb and gives it its own key; no code to scan.
+Say "Hey Mikey" and the arc reactor comes up over whatever is open, or over the lock
+screen. Say what you want and stop talking: there is no button. He answers in the voice the
+computer has, then listens six seconds more, so a conversation needs his name once. "Stop",
+"that's all" or a tap on the light ends it, and "Hey Mikey" interrupts him.
+
+- **What is heard.** The name is listened for on the phone, with a small offline model
+  (Vosk); nothing leaves it before that. Then the recording goes to this computer, over
+  Tailscale, and nowhere else.
+- **What needs a finger.** Anything that always asks shows Allow and Deny. A voice never
+  approves, and on a phone locked with a PIN, Allow asks for the PIN first. But anybody
+  in the room can call him and ask for the rest, as with the computer.
+- **While he uses the phone himself** he shrinks to a small light in the corner.
+- It is the phone's assistant, so it listens again by itself after a restart. "Stop
+  listening" is in its notification and in the app. `mikey revoke android-app` cuts it off.
+
+Building it needs a JDK and the Android SDK (platform 34), and downloads 50 MB the first time.
+
 What it does not do: work while this computer is off, or finish a reply after the
 page is closed. A reply cut off that way is stopped and says so.
 
@@ -492,6 +511,13 @@ the steps and sources behind the answer, and anything waiting for your approval.
 Space there to wake it without its name, or to stop it talking.
 `uv run mikey autostart on` does that at every login. The microphone is then on for
 as long as you are logged in.
+
+It also keeps the gateway running with no window (`apps/keeper.py`), and starts it again
+within seconds if it dies or hangs. So closing the `mikey jarvis` window only stops this
+computer listening; your phones still reach MIKEY. After changing code, restart `mikey jarvis`:
+it restarts the gateway too. What went wrong last is in `gateway.log` in MIKEY's home folder.
+`uv run mikey autostart off` stops all of it. He is still out of reach while the computer
+sleeps, is off, or nobody has logged in since it started.
 
 **Who hears you.** "Hey Mikey" is always listened for on this computer. Once it is awake,
 and until it goes back to sleep, the voice screen listens through Chrome's own speech

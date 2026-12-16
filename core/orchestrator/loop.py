@@ -474,6 +474,9 @@ class Orchestrator:
                     if phone_moved and pressing:
                         # Its numbers were for the screen before the last press.
                         wrong = "one action at a time: read the new screen first"
+                    elif self._approvals.pending() and tc.arguments.get("action") not in ("look", "see", "read"):
+                        # The buttons that say yes are on these very screens.
+                        wrong = "something else is waiting for their approval; try again once it is answered"
                     else:
                         hands = self._android if tc.name == "android" else self._laptop
                         try:

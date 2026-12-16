@@ -120,6 +120,16 @@ def test_the_model_cannot_describe_a_press_as_harmless(phone: Phone, tmp_path: P
     assert (judged["presses"], judged["typed"]) == ("Send", "I'll be late") and "Rahul" in judged["screen"]
 
 
+def test_his_own_app_is_never_pressed(phone: Phone, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(phone, "xml", lambda: f"<hierarchy>{_node(package='app.mikey', text='Allow', clickable='true')}</hierarchy>")
+    it = Android(tmp_path)
+    it.look()
+    for act in ({"action": "tap", "on": 1}, {"action": "tap", "x": 5, "y": 5}, {"action": "enter"}):
+        with pytest.raises(PhoneError, match="my own app"):
+            it.judged(act)
+    assert it.judged({"action": "home"}) == {"action": "home"}
+
+
 def test_a_number_has_to_match_its_name(phone: Phone, tmp_path: Path) -> None:
     phone.at = "chats"
     it = Android(tmp_path)
@@ -293,6 +303,17 @@ async def test_a_message_is_written_alone_and_sent_only_when_agreed(
     assert sum("On the Android phone now" in r for r in results) == 1
     # What an earlier screen said is remembered; its numbers, which now mean other buttons, are not.
     assert "please send the notes" in results[0] and "[1]" not in results[0]
+
+
+async def test_nothing_is_pressed_while_another_request_waits_for_a_yes(phone: Phone, tmp_path: Path) -> None:
+    """Or one conversation could press Allow for the other."""
+    phone.at = "chats"
+    orch, _, approvals = _orch(tmp_path, [_do({"action": "tap", "on": 1}), ModelResponse("ok", [])])
+    approvals.create("other", {"approval_id": "other"})
+    seen = [ev async for ev in orch.run_turn("s", "open Rahul's chat on my phone")]
+    [result] = [ev.data for ev in seen if ev.kind == "action_result"]
+    assert not result["ok"] and "waiting for their approval" in result["output"]
+    assert not any(c.startswith("input") for c in phone.commands)
 
 
 async def test_one_press_per_look(phone: Phone, tmp_path: Path) -> None:
