@@ -47,6 +47,13 @@ def test_the_key_is_never_on_a_command_line(phone: tuple[Android, dict[str, Any]
     assert "--es token 's3cret'\"'\"'; reboot'" in seen["script"]  # and is one word to the phone
 
 
+def test_other_accessibility_services_stay_on(phone: tuple[Android, dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
+    it, seen = phone
+    monkeypatch.setattr(Android, "_shell", lambda self, c, seconds=30: seen["commands"].append(c) or ("com.x/.Talk\n" if "get secure" in c else ""))
+    install(it, Path("a.apk"), "https://x", "t")
+    assert "settings put secure enabled_accessibility_services com.x/.Talk:app.mikey/app.mikey.Hands" in seen["commands"]
+
+
 def test_what_the_phone_refuses_is_left_to_the_person(phone: tuple[Android, dict[str, Any]]) -> None:
     it, seen = phone
     seen["refuses"] = "role add-role-holder"
@@ -66,6 +73,7 @@ def test_no_other_app_can_point_it_at_another_computer() -> None:
     }
     assert open_to_others[".PairReceiver"] == "android.permission.DUMP"  # which only adb has
     assert {n for n, p in open_to_others.items() if p is None} == {".MainActivity", ".NoRecognition"}
+    assert open_to_others[".Hands"] == "android.permission.BIND_ACCESSIBILITY_SERVICE"  # only Android itself
 
 
 def test_the_light_and_the_answer_are_still_the_web_pages_own() -> None:
@@ -128,7 +136,8 @@ TALK = [
     ("who wrote hamlet", True), ("who was the first person on the moon", True), ("i'm stressed about my exams", True),
     ("who is zorbin kalthrapp", False),  # it makes people up
     ("right and email to whole about the project", False), ("send a text to rahul", False), ("what's in the news", False),
-    ("what did i write in my notes", False), ("open excel on my laptop", False),
+    ("i want you to access for screen and play the game", False), ("play the game", False), ("read my latest mail", False),
+    ("who plays the piano in that film", True), ("what did i write in my notes", False), ("open excel on my laptop", False),
 ]
 
 

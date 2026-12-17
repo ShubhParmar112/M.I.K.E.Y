@@ -35,7 +35,7 @@ from core.policy.engine import ActionRequest, Decision, PolicyEngine
 from core.policy.preview import PREVIEWABLE, Preview, Previewer
 from core.reach import files
 from core.reach import laptop as laptop_module
-from core.reach.android import Android, PhoneError
+from core.reach.android import Android, AppHands, PhoneError
 from core.reach.laptop import Laptop
 from core.reach.phone import APPS
 from core.reach.projects import ProjectRegistry
@@ -144,7 +144,9 @@ ON_PHONE = (
 ON_ANDROID = (
     "\n\nThey are talking to you from their Android phone (Realme), the one the `android` "
     "tool uses, so \"open\" and \"my phone\" mean that tool. Use `open` and `screen` only "
-    "when they ask for the computer."
+    "when they ask for the computer. Use it as they would, without asking how or whether. "
+    "Pictures of its screen are only attached when new: what you said about an earlier one, you "
+    "did see, so never take it back because the picture is gone; look again instead."
 )
 #: Named, it is never this computer's screen that is meant.
 _ANDROID_SAID = re.compile(r"\b(?:android|realme|my (?:other |old |spare )?phone)\b", re.I)
@@ -247,6 +249,11 @@ class Orchestrator:
         """Somebody has begun to speak or write: most of what they ask goes to the operator."""
         self._gateway.warm(OPERATOR.system_prompt, self._tools_for(OPERATOR))
 
+    @property
+    def phone_app(self) -> AppHands:
+        """His app on the Android phone, for the gateway to pass on what it says."""
+        return self._android.app
+
     def warm_phone(self) -> None:
         self._android.warm()
 
@@ -261,7 +268,7 @@ class Orchestrator:
         phone_links = 0  # an iPhone opens only the first; the rest wait as links
         if self._reflex is not None:
             # In a thread: matching "open ..." can mean asking Windows what is installed.
-            request = await asyncio.to_thread(self._reflex.hear, user_input)
+            request = await asyncio.to_thread(self._reflex.hear, user_input, here=not elsewhere)
             if request is not None and not (elsewhere and request.action in COMPUTER_ONLY_REFLEXES):
                 yield StreamEvent(
                     "status",
@@ -743,11 +750,12 @@ class Orchestrator:
                         # What it said is kept, or he goes back to read it again and again.
                         # Its numbers are not: they belong to buttons that are gone.
                         old = messages[last_screen[tc.name]]
-                        said = old.text.partition("\n(a picture of it is attached")[0].replace(
-                            now_says, "An earlier screen"
-                        )
+                        said, seen, _ = old.text.partition("\n(a picture of it is attached")
+                        said = said.replace(now_says, "An earlier screen")
                         messages[last_screen[tc.name]] = replace(
-                            old, text=re.sub(r"^\[\d+\] ", "- ", said, flags=re.M)[:OLD_SCREEN_CHARS],
+                            old, text=re.sub(r"^\[\d+\] ", "- ", said, flags=re.M)[:OLD_SCREEN_CHARS]
+                            # Without this he takes what he said about it for something he made up.
+                            + ("\n(you were shown a picture of it then)" if seen else ""),
                             picture=b"",
                         )
                     last_screen[tc.name] = len(messages) - 1

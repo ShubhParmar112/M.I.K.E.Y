@@ -134,6 +134,7 @@ final class Asked {
     private static final Pattern OTHERS = p("\\bwho(?:'?s| is| are| was| were)\\b(?! the first\\b)"
         + "|\\b(?:e-?mails?|whats ?app|messages?|calendar|schedule|meetings?|news|headlines|scores?|stock|prices?|latest)\\b"
         + "|\\b(?:send|text|call|remind|book|order|buy|pay|delete|remember)\\b"
+        + "|\\b(?:my|the|this|your|for) screen\\b|\\bplay (?:the|a|an|my|this|some)\\b|^(?:open|play|tap|press|type|scroll|swipe|read)\\b"
         + "|\\b(?:my|the|this) (?:computer|laptop|pc|desktop|files?|folders?|notes|photos|documents?)\\b");
 
     private static String first(Matcher m) {

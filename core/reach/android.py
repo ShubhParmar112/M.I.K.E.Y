@@ -22,6 +22,7 @@ import base64
 import os
 import queue
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -32,19 +33,26 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from core.reach import cue as cue_game
+
 PORT = 5555
 #: His own app there: it has the buttons that say yes to him.
 OWN_APP = "app.mikey"
 MAX_SCREEN = 5_000
-PICTURE_WIDE = 648  # as Reader.java sends it
+AWAKE_S = 10  # shorter than any phone takes to turn its screen off
+PICTURE_SHORT = 648  # the shorter side, as Reader.java sends it
 MAX_TEXT = 2_000
 #: Longer than a search anybody means: it could be carrying text out in an address.
 MAX_SEARCH = 200
 
-ACTIONS = ("look", "see", "open", "tap", "hold", "drag", "type", "swipe", "back", "home", "enter", "notifications", "send")
+ACTIONS = ("look", "see", "open", "tap", "hold", "drag", "type", "swipe", "back", "home", "enter", "notifications", "aim", "send")
 #: The window in front. Quick, so it can be checked before every press.
 _FRONT = "dumpsys window | grep mCurrentFocus; true"
 _KEYS = {"back": 4, "home": 3, "enter": 66}
+_STATE = "dumpsys power | grep mWakefulness=; dumpsys window | grep mDreamingLockscreen; true"
+_WAKE = "input keyevent 224; wm dismiss-keyguard"
+#: How long adb is left alone once it was not there, before it is tried again.
+NO_ADB_S = 60
 
 #: Words on a button that does something nobody can take back.
 _FINAL = (
@@ -77,6 +85,85 @@ _PLAIN = str.maketrans({"’": "'", "‘": "'", "“": '"', "”": '"', "–": "
 
 class PhoneError(RuntimeError):
     """Why the phone could not be used, in words for the person."""
+
+
+class AppHands:
+    """His app on the phone, which asks here for what to do next (apps/android, Hands.java)."""
+
+    POLL_S = 25.0
+
+    def __init__(self) -> None:
+        self._turn = threading.Condition()
+        self._one = threading.Lock()
+        self._asked: dict[str, Any] | None = None
+        self._came: dict[str, Any] | None = None
+        self._waiting = 0
+        self._last = -1e9
+
+    def here(self) -> bool:
+        return self._waiting > 0 or time.monotonic() - self._last < 5
+
+    def poll(self, came: dict[str, Any], wait: float = POLL_S) -> dict[str, Any]:
+        """The phone's side: what came of the last, for the next. {} when there is none yet."""
+        with self._turn:
+            if came.get("id") and self._asked and came["id"] == self._asked["id"]:
+                self._came, self._asked = came, None
+                self._turn.notify_all()
+            self._waiting += 1
+            try:
+                self._turn.wait_for(lambda: self._asked is not None and not self._asked.get("taken"), wait)
+                if self._asked is None or self._asked.get("taken"):
+                    return {}
+                self._asked["taken"] = True
+                return {k: v for k, v in self._asked.items() if k != "taken"}
+            finally:
+                self._waiting -= 1
+                self._last = time.monotonic()
+
+    def ask(self, what: dict[str, Any], seconds: float = 20) -> str:
+        with self._one, self._turn:
+            self._asked, self._came = {"id": secrets.token_hex(6), **what}, None
+            self._turn.notify_all()
+            self._turn.wait_for(lambda: self._came is not None, seconds)
+            came, self._asked, self._came = self._came, None, None
+        if came is None:
+            raise PhoneError("the Android phone did not answer in time")
+        if came.get("error"):
+            raise PhoneError(f"the Android phone refused: {str(came['error'])[:300]}")
+        return str(came.get("said", ""))
+
+
+def _as_asked(command: str) -> dict[str, Any] | None:
+    """A shell command of this file, as his app is asked for the same. Every one there is."""
+    if command == _FRONT:
+        return {"do": "window"}
+    if command == _STATE:
+        return {"do": "awake"}
+    if command == _WAKE:
+        return {"do": "wake"}
+    word = shlex.split(command)
+    match word:
+        case ["input", "tap", x, y]:
+            return {"do": "swipe", "x": int(x), "y": int(y), "to_x": int(x), "to_y": int(y), "ms": 60}
+        case ["input", "swipe", x, y, to_x, to_y, ms]:
+            return {"do": "swipe", "x": int(x), "y": int(y), "to_x": int(to_x), "to_y": int(to_y), "ms": int(ms)}
+        case ["input", "keyevent", "123", *_]:
+            return {"do": "clear"}
+        case ["input", "keyevent", key]:
+            return {"do": next((name for name, n in _KEYS.items() if str(n) == key), "?")}
+        case ["input", "text", text]:
+            return {"do": "type", "text": text.replace("%s", " ")}
+        case ["cmd", "statusbar", "expand-notifications"]:
+            return {"do": "notifications"}
+        case ["cmd", "package", "query-activities", *_]:
+            return {"do": "apps"}
+        case ["am", "start", "-n", name]:
+            return {"do": "start", "app": name.partition("/")[0]}
+        case ["am", "start", "-a", _, "-d", link]:
+            return {"do": "start", "link": link}
+        case ["monkey", "-p", name, *_]:
+            return {"do": "start", "app": name}
+    return None
 
 
 @dataclass(frozen=True)
@@ -192,11 +279,68 @@ def is_final(item: Item | None, app: str) -> bool:
     return not said or bool(_FINAL_FIRST.match(said) or (len(said.split()) <= 4 and _FINAL_ANY.search(said)))
 
 
+#: What stands beside an OK that decides something. A notice has only the OK.
+_OR_NOT = re.compile(r"cancel|no|not now|no,? thanks|don'?t\b.*|deny|dismiss|back|never|later", re.I)
+
+
+def _harmless(item: Item, screen: Screen) -> bool:
+    """What `is_final` asks about by its name, or for want of one, and the rest of the screen clears."""
+    if _MONEY.search(screen.app.replace(".", " ")):
+        return False
+    said = item.label or item.name
+    if not said:
+        return screen.game  # the X of an advert; buying opens Google's own window, which is not the game's
+    return bool(re.fullmatch(r"ok(?:ay)?", said, re.I)) and not any(
+        _OR_NOT.fullmatch(i.label or i.name) for i in screen.items if i is not item
+    )
+
+
+#: What an advert's window is called by those who make them.
+_ADVERT = re.compile(r"/\S*(?:AdActivity|AdUnit|\bads?\b|applovin|ironsource|vungle|mbridge|inmobi|unity3d\.(?:ads|services)|chartboost|interstitial)", re.I)
+_CLOSE = re.compile(
+    r"(?:close|skip|dismiss|x|\u00d7|\u2715)(?: ?(?:the |this )?(?:ad|advert|video|button|now))?|no,? thanks|"
+    r"(?:continue|back|return) to (?:the )?(?:app|game)", re.I,
+)
+ADVERT_S = 45  # most can be closed within thirty
+
+
+def closer(screen: Screen) -> Item | None:
+    """What closes an advert: named so, or else the small nameless thing in a top corner."""
+    wide, tall = screen.size
+    for item in screen.items:
+        if _CLOSE.fullmatch((item.label or item.name).replace("_", " ").strip()):
+            return item
+    small = 0.13 * min(wide, tall)
+    corner = [
+        i for i in screen.items if not (i.label or i.name or i.field)
+        and i.box[2] - i.box[0] <= small and i.box[3] - i.box[1] <= small and i.box[1] < 0.15 * tall
+        and (i.box[2] > 0.85 * wide or i.box[0] < 0.15 * wide)
+    ]
+    return max(corner, key=lambda i: i.box[0], default=None)  # on the right first: the left one is often the sound
+
+
+#: How some games are played, which they say once and then never again.
+_KNOWN = {
+    "com.eivaagames.RealPool3DFree": (
+        "Real Pool 3D: first press the film camera at the bottom left until the table is seen from straight above. "
+        "The ball beside the player's name at the top left shows, one after another, the balls that player may hit; green edge: "
+        "whose turn it is. With the cue ball in hand a green tick at the bottom right puts it down. `aim` with "
+        "`shoot` from the top of the power bar on the right to as far down it as the power needed (a third for a "
+        "near ball, half for a far one, all of it for the break)."
+    ),
+    "com.miniclip.eightballpool": (
+        "8 Ball Pool: `aim` with `shoot` from the top of the power bar on the left to as far down it as the power "
+        "needed. Its matches are against real people and its rules forbid automated play, so play practice or "
+        "offline, and tell them why."
+    ),
+}
+
+
 #: Said with each picture of a game. Without it he looked twice after every move.
 _PLAYING = (
     "\n(taken after everything stopped moving, so play from it: no need to look again. If it is a "
     "board of tiles to swap, answer with `drag` and 2 or 3 swaps in `moves`, the top one first; "
-    "one that no longer fits just slides back.)"
+    "one that no longer fits just slides back. If the game explains itself, read it: its controls are told once.)"
 )
 #: Swaps in one go. More than this and the last ones are about a board long gone.
 MAX_MOVES = 3
@@ -269,6 +413,9 @@ class Android:
         self._using = ""
         self._reader: _Reader | None = None
         self._reading = threading.Lock()
+        self.app = AppHands()
+        self._no_adb = -1e9  # when adb was last found missing
+        self._woken = 0.0  # when it was last known to be on and unlocked
         self._zoom = 1.0  # how much bigger the screen is than its picture
         self.picture = b""  # what the last action showed, when there was nothing to read
 
@@ -313,7 +460,22 @@ class Android:
             raise PhoneError("more than one Android phone is plugged in; leave only the one to use")
         return cable[0] if cable else saved if saved in real else real[0]
 
+    def _by_app(self) -> bool:
+        """Whether his app there is used instead of adb, which is quicker at pictures but gone once
+        the phone restarts, until it has had its cable."""
+        if self._using or not self.app.here():
+            return False
+        if time.monotonic() - self._no_adb > NO_ADB_S:
+            try:
+                self._using = self.serial()
+                return False
+            except PhoneError:
+                self._no_adb = time.monotonic()
+        return True
+
     def _shell(self, command: str, seconds: float = 30) -> str:
+        if self._by_app() and (what := _as_asked(command)) is not None:
+            return self.app.ask(what, seconds)
         self._using = self._using or self.serial()
         try:
             return self._adb("-s", self._using, "shell", command, seconds=seconds)
@@ -356,6 +518,8 @@ class Android:
 
     def _quick(self) -> str:
         """The screen from the reader that stays running. "" when it cannot be used."""
+        if self._by_app():
+            return self.app.ask({"do": "look"})
         with self._reading:
             return self._read_quickly()
 
@@ -396,9 +560,11 @@ class Android:
                 time.sleep(1)
         raise AssertionError("unreachable")
 
-    def _photo(self) -> bytes:
-        """The screen once it is still. Apps that forbid it, like most banks, come out black."""
-        if self._reader is not None and (said := self._reader.read("picture")) and said.strip():
+    def _photo(self, now: bool = False) -> bytes:
+        """The screen once it is still, or `now`. Apps that forbid it, like most banks, come out black."""
+        if self._by_app():
+            return base64.b64decode(self.app.ask({"do": "picture", "now": now}))
+        if self._reader is not None and (said := self._reader.read("picture now" if now else "picture")) and said.strip():
             return base64.b64decode(said.strip())
         self._using = self._using or self.serial()
         done = subprocess.run(
@@ -408,17 +574,44 @@ class Android:
         )
         return done.stdout if done.stdout.startswith(b"\x89PNG") else b""
 
+    def _past_advert(self, screen: Screen) -> str:
+        """Close an advert as soon as it lets itself be closed, without anybody thinking about it."""
+        game, ends, pressed = screen.app, time.monotonic() + ADVERT_S, 0
+        while time.monotonic() < ends and _ADVERT.search(screen.window):
+            item = closer(screen)
+            if item is not None and pressed < 6:
+                self._shell(f"input tap {(item.box[0] + item.box[2]) // 2} {(item.box[1] + item.box[3]) // 2}")
+                pressed += 1
+            time.sleep(1.5)
+            screen = self.look()
+            if screen.app != game:  # it opened a shop instead
+                self._shell("input keyevent 4")
+                time.sleep(1)
+                screen = self.look()
+                for _ in range(3):
+                    if screen.app == game:
+                        break
+                    self._shell(f"monkey -p {shlex.quote(game)} -c android.intent.category.LAUNCHER 1")
+                    time.sleep(2.5)
+                    screen = self.look()
+        if _ADVERT.search(screen.window):
+            return "An advert is in front and does not say how it is closed: find its X, or `back`. Never press what it offers.\n"
+        return "(an advert came up and was closed)\n"
+
     def _shown(self, see: bool = False) -> str:
         screen = self.look()
-        self.picture = self._photo() if see or not screen.lines else b""
+        advert = self._past_advert(screen) if _ADVERT.search(screen.window) else ""
+        screen = self._seen or screen
+        # A game may have one line for all of itself ("Game view"), which is nothing to play from.
+        self.picture = self._photo() if see or screen.game or not screen.lines else b""
         if not self.picture:
-            return screen.text()
+            return advert + screen.text()
         wide, tall = screen.size
-        self._zoom = max(1.0, wide / PICTURE_WIDE) if self.picture.startswith(b"\xff\xd8") else 1.0
+        self._zoom = max(1.0, min(wide, tall) / PICTURE_SHORT) if self.picture.startswith(b"\xff\xd8") else 1.0
         wide, tall = round(wide / self._zoom), round(tall / self._zoom)
         return (
-            f"{screen.text()}\n(a picture of it is attached: {wide} wide, {tall} tall, 0,0 at the top left)"
-            + (_PLAYING if screen.game else "")
+            f"{advert}{screen.text()}\n(a picture of it is attached: {wide} wide, {tall} tall, 0,0 at the top left)"
+            + (_PLAYING + (f"\n{_KNOWN[screen.app]}" if screen.app in _KNOWN else "") if screen.game else "")
         )
 
     def _point(self, args: dict[str, Any], screen: Screen, x: str = "x", y: str = "y") -> tuple[int, int]:
@@ -452,6 +645,12 @@ class Android:
         ) if k in args}
         if action == "drag" and args.get("moves"):
             return {"action": "drag", "moves": self._moves(args["moves"], self._seen or self.look())}
+        if action == "aim":
+            screen = self._seen or self.look()
+            if not screen.game or _MONEY.search(screen.app.replace(".", " ")):
+                raise PhoneError("`aim` is only for games")
+            # shortcut: what it presses to shoot is not judged, since nothing in a game is.
+            return {"action": "aim", **{k: args[k] for k in ("cue", "balls", "others", "pockets", "shoot") if k in args}}
         if action not in ("tap", "hold", "drag", "enter", "send", "swipe", "type"):
             return {"action": action, **plain}
         screen = self._seen or self.look()
@@ -475,7 +674,7 @@ class Android:
             if item is None:
                 raise PhoneError(f"there is nothing numbered {args.get('on')} there. {self.look().text()}")
             item = as_named(item, args)
-            final = is_final(item, screen.app)
+            final = is_final(item, screen.app) and not _harmless(item, screen)
             pressed = item.label or item.name or "an unlabelled button"
         else:
             final, pressed = is_final(Item(" ", "", (0, 0, 0, 0), field=True), screen.app), ""
@@ -497,6 +696,8 @@ class Android:
             return self._shown(see=action == "see")
         if action == "open":
             did = self._open(str(args.get("target", "")).strip())
+        elif action == "aim":
+            did = self._aim(args)
         elif action == "drag" and args.get("moves"):
             did = self._play(args["moves"])
         elif action == "drag" or (action in ("tap", "hold") and args.get("on") is None):
@@ -515,18 +716,21 @@ class Android:
             did = f"pressed {action}"
         else:
             raise PhoneError(f"unknown action '{action}'; use one of {', '.join(ACTIONS[:-1])}")
-        time.sleep(2 if action == "open" else 0.5)  # then the reader waits for it to settle
+        time.sleep(0.8 if action == "open" else 0.3)  # then the reader waits for it to settle
         return f"{did}.\n\n{self._shown()}"
 
     def _wake(self) -> None:
-        state = "dumpsys power | grep mWakefulness=; dumpsys window | grep mDreamingLockscreen; true"
-        now = self._shell(state)
+        if time.monotonic() - self._woken < AWAKE_S:
+            self._woken = time.monotonic()  # each thing done keeps the screen on
+            return
+        now = self._shell(_STATE)
         if "mWakefulness=Awake" not in now or "mDreamingLockscreen=true" in now:
-            self._shell("input keyevent 224; wm dismiss-keyguard")
+            self._shell(_WAKE)
             time.sleep(1)
-            now = self._shell(state)
+            now = self._shell(_STATE)
         if "mDreamingLockscreen=true" in now:
             raise PhoneError("the Android phone is locked: ask them to unlock it. Never ask for its PIN")
+        self._woken = time.monotonic()
 
     def _open(self, target: str) -> str:
         if not target:
@@ -635,6 +839,85 @@ class Android:
             return f"dragged {args['x']},{args['y']} to {args['to_x']},{args['to_y']}"
         self._shell(f"input swipe {x} {y} {x} {y} {900 if action == 'hold' else 60}")
         return f"pressed {args['x']},{args['y']}"
+
+    def _aim(self, args: dict[str, Any]) -> str:
+        """Choose the shot and turn the cue until the game's own aim line is on it."""
+        if self._seen is None:
+            raise PhoneError("look first")
+        short, zoom = min(self._seen.size), self._zoom
+        try:
+            near = (float(args["cue"][0]), float(args["cue"][1]))
+            said = {k: [(float(p[0]), float(p[1])) for p in args.get(k) or []] for k in ("balls", "others", "pockets")}
+            pull = [(int(p[0]), int(p[1])) for p in args.get("shoot") or []]
+        except (KeyError, TypeError, ValueError, IndexError):
+            raise PhoneError("aim needs `cue` [x,y], and `balls`, `others` and `pockets` as lists of [x,y]") from None
+        if not said["balls"]:
+            raise PhoneError("aim needs `balls`: the ones that may be hit now")
+        reach = 14.0
+        try:
+            picture = cue_game.Picture(self._photo())
+            centre, radius = cue_game.ball(picture, near, reach)
+            found: dict[str, list[cue_game.Point]] = {"balls": [], "others": []}
+            for k, into in found.items():
+                for p in said[k]:
+                    try:
+                        at, size = cue_game.ball(picture, p, reach)
+                        into.append(at if size < 1.5 * radius else p)  # several touching look like one
+                    except cue_game.CannotAim:
+                        continue
+            if not found["balls"]:
+                raise cue_game.CannotAim("there is no ball where you said; give the middle of each, from the latest picture")
+            shot = cue_game.choose(centre, found["balls"], found["others"], said["pockets"], radius)
+            now = cue_game.line(picture, centre, radius)
+            if now is None:
+                raise cue_game.CannotAim("no aim line can be seen; use a view from straight above, on your own turn")
+            to = cue_game.angle(centre, shot.touch)
+            # A finger's way from the ball, on the side with more room, and across from there.
+            side = 1 if centre[0] < picture.wide / 2 else -1
+            arm = 0.28 * picture.wide
+            # Away from the edges, where a finger pulls the phone's own panels in.
+            low, high = 0.16 * short / zoom, 0.84 * short / zoom
+            x, middle = centre[0] + side * arm, min(max(centre[1], 0.4 * short / zoom), 0.6 * short / zoom)
+
+            def drag(far: float) -> float | None:
+                y1, y2 = (min(max(middle + e * side * far / 2, low), high) for e in (-1, 1))
+                self._shell("input swipe " + " ".join(str(round(n * zoom)) for n in (x, y1, x, y2)) + " 400")
+                time.sleep(0.25)
+                seen = cue_game.line(cue_game.Picture(self._photo(now=True)), centre, radius)
+                return None if seen is None else cue_game.turn(seen, to)
+
+            off = cue_game.settle(cue_game.turn(now, to), arm, drag)
+        except cue_game.CannotAim as exc:
+            raise PhoneError(str(exc)) from exc
+        if abs(off) > 1.0:
+            raise PhoneError(f"the cue would not turn to the shot: {off:.1f} degrees short. Aim with `drag` instead")
+        did = f"aimed at {shot}; the line is {abs(off):.2f} degrees off"
+        if len(pull) == 2:
+            (x, y), (to_x, to_y) = ((round(a * zoom), round(b * zoom)) for a, b in pull)
+            self._shell(f"input swipe {x} {y} {to_x} {to_y} 600")
+            did += ", and shot"
+            if not self._my_turn(picture, (pull[0], pull[1])):
+                did += " (the turn has not come back: see whose it is, or whether it is over)"
+        return did
+
+    def _my_turn(self, before: cue_game.Picture, bar: tuple[cue_game.Point, cue_game.Point]) -> bool:
+        """Wait until the balls lie still and the power bar is back, which is after the other's shot.
+        Not when nothing has moved for a while either: the ball is in hand, or it is over."""
+        window, ends, quiet, last = self._seen.window if self._seen else "", time.monotonic() + 60, 0, b""
+        time.sleep(2)
+        while time.monotonic() < ends and quiet < 4:
+            if _front(self._shell(_FRONT)) != window:
+                return False
+            photo = self._photo()
+            if not photo:
+                return False
+            now = cue_game.Picture(photo)
+            if cue_game.same(before, now, bar):
+                return True
+            edge = (0.15 * now.wide, 0.5 * now.tall), (0.85 * now.wide, 0.5 * now.tall)
+            quiet = quiet + 1 if last and cue_game.same(cue_game.Picture(last), now, edge) else 0
+            last = photo
+        return False
 
     def _swipe(self, direction: str) -> str:
         wide, tall = (self._seen or self.look()).size

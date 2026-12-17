@@ -164,8 +164,9 @@ class Reflex:
 
     # --- what was asked ------------------------------------------------------
 
-    def hear(self, said: str) -> Request | None:
-        """The request in `said`, or None when it needs a model."""
+    def hear(self, said: str, *, here: bool = True) -> Request | None:
+        """The request in `said`, or None when it needs a model. Not `here`: nothing is to be opened
+        on this computer, so its apps and files are not searched, which takes seconds."""
         text = _TAIL.sub("", _LEAD.sub("", said.strip()))
         if not text or len(text) > 200:
             return None
@@ -181,6 +182,8 @@ class Reflex:
         if m := _TIMER.fullmatch(text):
             spoken = m["wake"] if m["wake"] is not None else f"{m['before']} {m['after']}"
             return Request("timer", {"text": spoken.strip(), "wake": m["wake"] is not None})
+        if not here:
+            return None
         if (m := _TAB.fullmatch(text)) and (m["then"] or re.search(r"\b(?:tab|window|browser)\b", text, re.I)):
             if not m["then"]:
                 return Request("open_site", {"name": "a new tab", "url": SITES["google"]})

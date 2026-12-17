@@ -104,7 +104,7 @@ ACTION_RULES: dict[str, dict[str, Decision]] = {
     # core/reach/android.py decides which those are, not the model.
     "android": {
         **dict.fromkeys(
-            ("look", "see", "open", "tap", "hold", "drag", "type", "swipe", "back", "home", "enter", "notifications"),
+            ("look", "see", "open", "tap", "hold", "drag", "type", "swipe", "back", "home", "enter", "notifications", "aim"),
             Decision.ALLOW,
         ),
         "send": Decision.ASK,

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 import shlex
+import threading
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import quoteattr
@@ -305,6 +307,36 @@ async def test_a_message_is_written_alone_and_sent_only_when_agreed(
     assert "please send the notes" in results[0] and "[1]" not in results[0]
 
 
+@pytest.mark.parametrize(("buttons", "app", "game", "asks"), [
+    (["OK"], "com.mail", "false", False), (["OK", "Close"], "com.mail", "false", False),
+    (["OK", "Cancel"], "com.mail", "false", True), (["OK"], "com.mybank", "false", True),
+    (["Yes"], "com.mail", "false", True), (["Send"], "com.pool", "true", True),
+    ([""], "com.pool", "true", False), ([""], "com.mail", "false", True), ([""], "com.mybank.game", "true", True),
+])
+def test_a_notice_and_an_advert_do_not_ask_but_a_decision_does(
+    phone: Phone, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, buttons: list[str], app: str, game: str, asks: bool
+) -> None:
+    inside = "".join(_node(text=b, clickable="true", bounds=f"[0,{n}00][900,{n}90]") for n, b in enumerate(buttons, 1))
+    monkeypatch.setattr(phone, "xml", lambda: f"<hierarchy>{_node(inside, package=app)}</hierarchy>\ngame={game}")
+    assert (Android(tmp_path).judged({"action": "tap", "on": 1})["action"] == "send") is asks
+
+
+async def test_a_game_with_one_line_of_text_is_seen_after_every_move(
+    phone: Phone, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _game(phone, monkeypatch)
+    of_all = _node(package="com.pool", text="Game view")
+    monkeypatch.setattr(phone, "xml", lambda: f"<hierarchy>{of_all}</hierarchy>\ngame=true")
+    orch, model, _ = _orch(tmp_path, [
+        _do({"action": "look"}), _do({"action": "tap", "x": 5, "y": 5}), ModelResponse(text="Won.", tool_calls=[]),
+    ])
+    async for _ in orch.run_turn("s", "play the game on my phone"):
+        pass
+    first, second = [m for m in model.calls[-1] if m.role == "tool_result"]
+    assert "Game view" in second.text and second.picture
+    assert not first.picture and "you were shown a picture of it then" in first.text
+
+
 async def test_nothing_is_pressed_while_another_request_waits_for_a_yes(phone: Phone, tmp_path: Path) -> None:
     """Or one conversation could press Allow for the other."""
     phone.at = "chats"
@@ -324,3 +356,69 @@ async def test_one_press_per_look(phone: Phone, tmp_path: Path) -> None:
     first, second = [ev.data for ev in seen if ev.kind == "action_result"]
     assert first["ok"] and not second["ok"] and "one action at a time" in second["output"]
     assert phone.sent == []
+
+
+# --- through his own app, with no adb ---------------------------------------------
+
+
+def _app_phone(it: Android, phone: Phone, stop: threading.Event) -> threading.Thread:
+    """Hands.java, as far as the computer can tell."""
+    def live() -> None:
+        came: dict[str, Any] = {}
+        while not stop.is_set():
+            what = it.app.poll(came, wait=0.05)
+            came = {}
+            if not what:
+                continue
+            done = {k: v for k, v in what.items() if k != "id"}
+            phone.commands.append(done)  # type: ignore[arg-type]
+            said = {"look": phone.xml() + f"\nmCurrentFocus={phone.at}\n", "window": f"mCurrentFocus={phone.at}",
+                    "awake": "mWakefulness=Awake", "apps": "  com.whatsapp/.Main\n"}.get(done["do"], "")
+            if done["do"] == "start":
+                phone.at = "chats"
+            elif done["do"] == "swipe" and done["y"] == 400:
+                phone.at = "chat"
+            elif done["do"] == "type":
+                phone.box += done["text"]
+            came = {"id": what["id"], "said": said}
+    thread = threading.Thread(target=live, daemon=True)
+    thread.start()
+    return thread
+
+
+def test_without_adb_his_own_app_does_the_same(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    phone, stop = Phone(), threading.Event()
+
+    def gone(self: Android, *args: str, seconds: float = 30) -> str:
+        return "List of devices attached\n"
+
+    monkeypatch.setattr(Android, "_adb", gone)
+    it = Android(tmp_path)
+    with pytest.raises(PhoneError, match="not connected"):
+        it.look()
+    thread = _app_phone(it, phone, stop)
+    while not it.app.here():
+        pass
+    try:
+        for step in ({"action": "open", "target": "whatsapp"}, {"action": "tap", "on": 1}, {"action": "type", "on": 1, "text": "100% s"}):
+            it.do(it.judged(step))
+        assert phone.box == "100% s"
+        assert {"do": "start", "app": "com.whatsapp"} in phone.commands
+        assert it.judged({"action": "tap", "on": 2})["action"] == "send"  # and what asks is the same
+    finally:
+        stop.set()
+        thread.join(2)
+
+
+def test_every_command_there_is_has_its_likeness_in_the_app() -> None:
+    """Or it would be sent to an adb that is not there."""
+    source = Path(android.__file__).read_text("utf-8")
+    used = re.findall(r'self\._shell\(\s*f?"([^"]+)"', source)
+    assert len(used) > 8
+    for command in used:
+        plain = re.sub(r"\{.*\}" if "quote" in command else r"\{[^}]*\}", "1", command)
+        if plain.startswith(("input swipe ", "input keyevent 123")):
+            plain = "input swipe 1 1 1 1 1" if "swipe" in plain else plain
+        if plain.startswith("getprop") or "addr show" in plain:
+            continue  # setting up the cable
+        assert android._as_asked(plain) is not None, command

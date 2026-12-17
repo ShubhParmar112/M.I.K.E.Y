@@ -360,7 +360,24 @@ screen as text and taps, types and swipes through adb (`core/reach/android.py`).
 first time it needs no cable until the phone restarts; with Tailscale on the phone it works
 from any network.
 
-Looking, opening, typing and scrolling never ask. Any press that cannot be undone (Send,
+Playing a game, he gets a picture after every move and goes on until it is over or you stop him.
+Mail and messages he fills in through a link to the app, ready for Send.
+
+Pool, snooker and carrom seen from above he does not aim by eye (`core/reach/cue.py`): he says
+which balls are his, and the code finds their exact middles in the picture, picks the shot that
+forgives most, and turns the cue until the game's own aim line is on it, to a tenth of a degree. It
+does not plan where the cue ball stops, and it needs a game that draws an aim line. Playing by
+machine against real people online breaks the rules of games such as 8 Ball Pool and can cost the
+account, so he is told to play the computer or practise. Adverts are closed as soon as they allow it.
+
+**Without USB debugging.** After the phone restarts, adb is gone until it has had its cable once.
+Mikey's own app takes over then (`Hands.java`, an Android accessibility service that `mikey android
+--app` switches on): it asks this computer what to do next over Tailscale, with its own key, and
+opens no port. The same things ask first. It is slower at pictures, since Android allows an app one
+a second. It can read everything on that screen except password boxes; switch it off under Settings,
+Accessibility, Mikey.
+
+Looking, opening, typing and scrolling never ask, nor does a lone OK, or an advert's nameless X in a game. Any press that cannot be undone (Send,
 Pay, Delete, Call, Install, a button with no name) asks first and shows what is typed and
 where, and every press in a money app asks. The code decides which presses those are, from
 the button, not the model. Passwords and PINs are yours to type.

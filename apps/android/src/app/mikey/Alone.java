@@ -50,7 +50,7 @@ import java.util.concurrent.TimeoutException;
  * small one (Brain.java), if it is here. Nothing here deletes, sends or buys.
  */
 final class Alone {
-    private static final String NEEDS_IT = "That one needs your computer, sir. I can’t reach it. On my own I can open apps, "
+    private static final String NEEDS_IT = "I can’t reach your computer, sir, and that one needs it. On my own I can open apps, "
         + "set timers and alarms, check the weather, look somebody or something up, and control this phone.";
     /** The nearest this phone has to the computer's voice: a British man, made on the phone. */
     private static final String LIKE_HIS = "en-gb-x-rjs-local";

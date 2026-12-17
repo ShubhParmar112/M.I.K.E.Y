@@ -335,4 +335,10 @@ def _tool_calls(text: str) -> list[ToolCall]:
         asked = json.JSONDecoder().raw_decode(body[start:])[0]["tool_calls"]
         return [ToolCall(ulid(), str(c["name"]), dict(c.get("arguments") or {})) for c in asked]
     except (ValueError, KeyError, TypeError):
-        return []
+        pass
+    # A bracket out of place, which is common after a long note: each call is still whole.
+    calls = []
+    for m in re.finditer(r'\{\s*"name"\s*:\s*"([\w-]+)"\s*,\s*"arguments"\s*:\s*(?=\{)', body[start:]):
+        with contextlib.suppress(ValueError):
+            calls.append(ToolCall(ulid(), m[1], json.JSONDecoder().raw_decode(body[start:], m.end())[0]))
+    return calls

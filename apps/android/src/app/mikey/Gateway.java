@@ -76,6 +76,11 @@ final class Gateway {
         all(post("/v1/ready?voice=true&phone=true", "application/json", new byte[0], 60_000).getInputStream());
     }
 
+    /** What came of the last thing done on this phone, for the next one. Waits until there is one. */
+    JSONObject hands(JSONObject came) throws IOException, JSONException {
+        return new JSONObject(new String(all(post("/v1/hands", "application/json", bytes(came), 60_000).getInputStream()), StandardCharsets.UTF_8));
+    }
+
     /** What was said, as {text, language}. */
     JSONObject hear(byte[] wav) throws IOException, JSONException {
         return new JSONObject(new String(all(post("/v1/voice/hear", "audio/wav", wav, 60_000).getInputStream()), StandardCharsets.UTF_8));

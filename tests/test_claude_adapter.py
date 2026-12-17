@@ -121,6 +121,13 @@ async def test_a_call_written_out_as_text_is_taken_as_meant(claude: dict[str, An
     assert resp.text == ""
 
 
+async def test_a_call_with_a_bracket_out_of_place_is_done_and_not_read_aloud(claude: dict[str, Any]) -> None:
+    claude["answer"]["result"] = '{"tool_calls": [{"name": "fs_read", "arguments": {"path": "a } b", "part": 2}]}}'
+    resp = await ClaudeAdapter().complete("s", [ChatMessage("user", "read it")], [TOOL])
+    assert [(c.name, c.arguments) for c in resp.tool_calls] == [("fs_read", {"path": "a } b", "part": 2})]
+    assert resp.text == ""
+
+
 async def test_the_latest_picture_is_shown_to_it(claude: dict[str, Any]) -> None:
     await ClaudeAdapter().complete("s", [
         ChatMessage("user", "play"), ChatMessage("tool_result", "the board", picture=b"\x89PNG"),

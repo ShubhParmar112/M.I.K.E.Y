@@ -787,6 +787,18 @@ def create_app(config: Config = CONFIG, adapter: ModelAdapter | None = None) -> 
                 ears().load()
         return {"ok": True}
 
+    @app.post("/v1/hands")
+    async def hands(request: Request) -> dict[str, Any]:
+        """Mikey's app on the Android phone asks what to do there next. Nobody else may: what it
+        answers is what he believes to be on that screen."""
+        if request.state.client != "device:android-app":
+            raise HTTPException(403, "only the Android app")
+        try:
+            came = await request.json()
+        except ValueError:
+            came = {}
+        return await asyncio.to_thread(orch.phone_app.poll, came if isinstance(came, dict) else {})
+
     @app.post("/v1/voice/hear")
     async def hear_recording(request: Request) -> dict[str, str]:
         """What a phone recorded, as text, worked out on this computer: the phone's own

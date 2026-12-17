@@ -11,6 +11,7 @@ from pathlib import Path
 from core.reach.android import Android, PhoneError
 
 APP = "app.mikey"
+HANDS = f"{APP}/{APP}.Hands"
 DEVICE = "android-app"  # its own name in `mikey devices`, so it can be cut off alone
 
 
@@ -48,12 +49,22 @@ def install(phone: Android, apk: Path, url: str, token: str) -> list[str]:
         ("allow the microphone for Mikey", f"pm grant {APP} android.permission.RECORD_AUDIO"),
         ("let Mikey appear on top of other apps", f"appops set {APP} SYSTEM_ALERT_WINDOW allow"),
         ("let Mikey run in the background", f"dumpsys deviceidle whitelist +{APP}"),
+        # Asleep, it cuts him off from the computer.
+        ("let Tailscale run in the background", "dumpsys deviceidle whitelist +com.tailscale.ipn"),
         ("choose Mikey as the assistant app", f"cmd role add-role-holder android.app.role.ASSISTANT {APP}"),
     ):
         try:
             phone._shell(command)
         except PhoneError:
             left.append(what)
+    # His eyes and fingers when adb is gone, beside any other such service there is.
+    try:
+        there = phone._shell("settings get secure enabled_accessibility_services").strip()
+        every = [s for s in there.split(":") if s and s != "null" and s != HANDS] + [HANDS]
+        phone._shell(f"settings put secure enabled_accessibility_services {shlex.quote(':'.join(every))}")
+        phone._shell("settings put secure accessibility_enabled 1")
+    except PhoneError:
+        left.append("switch Mikey on under Settings, Accessibility")
     # Through standard input: a key on a command line can be read by every other program.
     said = phone.script(
         f"am broadcast --receiver-foreground -n {APP}/.PairReceiver "

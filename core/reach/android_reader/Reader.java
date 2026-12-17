@@ -24,14 +24,15 @@ import java.util.concurrent.TimeoutException;
  */
 public final class Reader {
     static final String END = "--mikey-end--";
-    private static final int WIDE = 648;
+    private static final int SHORT = 648; // the shorter side of a picture: on its side it is as sharp
     /** Of the 7200 points compared: an idle board changed up to 100, a swap 400 to 800. */
     private static final int TWINKLE = 130;
     private static volatile long asked = System.currentTimeMillis();
 
     /** The screen, small enough to send quickly, once it has stopped moving: a game's falling
-     *  tiles are over, though something may always twinkle. Moving for good, it is taken anyway. */
-    private static String picture(UiAutomation ui) throws Exception {
+     *  tiles are over, though something may always twinkle. Moving for good, it is taken anyway.
+     *  Or `now`, whatever moves. */
+    private static String picture(UiAutomation ui, boolean now_) throws Exception {
         long ends = System.currentTimeMillis() + 4_500;
         int[] before = null;
         for (int still = 0; ; ) {
@@ -48,10 +49,10 @@ public final class Reader {
             }
             still = before != null && moved < TWINKLE ? still + 1 : 0;
             before = now;
-            if (still >= 3 || System.currentTimeMillis() > ends) {
-                int wide = Math.min(WIDE, plain.getWidth());
+            if (now_ || still >= 3 || System.currentTimeMillis() > ends) {
+                double by = Math.min(1, (double) SHORT / Math.min(plain.getWidth(), plain.getHeight()));
                 Bitmap small = Bitmap.createScaledBitmap(
-                    plain, wide, plain.getHeight() * wide / plain.getWidth(), true);
+                    plain, (int) Math.round(plain.getWidth() * by), (int) Math.round(plain.getHeight() * by), true);
                 ByteArrayOutputStream out = new ByteArrayOutputStream();
                 small.compress(Bitmap.CompressFormat.JPEG, 85, out);
                 return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
@@ -90,8 +91,8 @@ public final class Reader {
         BufferedReader in = new BufferedReader(new InputStreamReader(System.in));
         for (String line; (line = in.readLine()) != null; ) {
             asked = System.currentTimeMillis();
-            if (line.equals("picture")) {
-                try { System.out.print(picture(ui)); } catch (Exception e) { /* no picture */ }
+            if (line.startsWith("picture")) {
+                try { System.out.print(picture(ui, line.endsWith("now"))); } catch (Exception e) { /* no picture */ }
                 System.out.println("\n" + END);
                 System.out.flush();
                 continue;
@@ -99,7 +100,7 @@ public final class Reader {
             file.delete();
             try {
                 // A playing video never goes quiet; what is there is read anyway.
-                try { ui.waitForIdle(400, 2_500); } catch (TimeoutException e) { /* read it as it is */ }
+                try { ui.waitForIdle(300, 1_300); } catch (TimeoutException e) { /* read it as it is */ }
                 AccessibilityNodeInfo root = ui.getRootInActiveWindow();
                 if (root != null) {
                     AccessibilityNodeInfoDumper.dumpWindowToFile(root, file, 0, 100_000, 100_000);

@@ -156,6 +156,8 @@ public final class ListenService extends Service {
             if (mine == turn) away = !there;
             looked.countDown();
             if (!there) {
+                // Tailscale may only have been put to sleep: for the next question, or this one.
+                sendBroadcast(new Intent("com.tailscale.ipn.CONNECT_VPN").setClassName("com.tailscale.ipn", "com.tailscale.ipn.IPNReceiver"));
                 alone(); // his voice takes a moment to start
                 return;
             }
