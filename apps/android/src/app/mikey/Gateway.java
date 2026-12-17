@@ -15,7 +15,10 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 
-/** Mikey himself, on the computer. All the thinking, hearing and speaking is done there. */
+/**
+ * Mikey himself, on the computer. All the thinking, hearing and speaking is done there, and
+ * Alone.java does what it can when there is no reaching it.
+ */
 final class Gateway {
     interface Events { void on(JSONObject event) throws JSONException; }
 
@@ -33,7 +36,7 @@ final class Gateway {
     private HttpURLConnection post(String path, String type, byte[] body, int patience) throws IOException {
         HttpURLConnection c = (HttpURLConnection) new URL(url + path).openConnection();
         open = c;
-        c.setConnectTimeout(10_000);
+        c.setConnectTimeout(5_000); // a computer that is off never answers at all
         c.setReadTimeout(patience);
         c.setRequestMethod("POST");
         c.setDoOutput(true);
@@ -53,6 +56,20 @@ final class Gateway {
     }
 
     private static byte[] bytes(JSONObject o) { return o.toString().getBytes(StandardCharsets.UTF_8); }
+
+    /** Whether the computer can be reached at all, and quickly: nothing there has to start for this. */
+    boolean there() {
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL(url + "/app/icon.svg").openConnection();
+            c.setConnectTimeout(5_000);
+            c.setReadTimeout(5_000);
+            int code = c.getResponseCode();
+            c.disconnect();
+            return code == 200;
+        } catch (IOException e) {
+            return false;
+        }
+    }
 
     /** Somebody is about to ask something: what is slow to start on the computer starts now. */
     void ready() throws IOException {

@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, viewport-fit=cover">
+<title>Mikey</title>
+<!-- The app's own screen. MainActivity.java says what is in it. style.css and reactor.js come from apps/web. -->
+<link rel="stylesheet" href="style.css">
+<style>
+  html, body { height: 100%; overflow: hidden; user-select: none; -webkit-tap-highlight-color: transparent; }
+  body { display: flex; flex-direction: column; gap: 24px; padding: 24px; color: var(--ink); background: #050608; }
+  body.lit { background: radial-gradient(130vmax 80vmax at 50% 26%, rgba(34, 98, 240, 0.16), transparent 68%) #050608; }
+  #talk { flex: 1 1 0; min-height: 0; width: 100%; padding: 0; border: 0; background: none; display: grid; place-items: center; }
+  .reactor { width: min(86vw, 44vh); margin: 0; transition: transform 160ms ease-out; }
+  #talk:active .reactor { transform: scale(0.97); }
+  .says { text-align: center; }
+  h1 { font: 300 38px/1.12 system-ui, sans-serif; letter-spacing: -0.03em; text-wrap: balance; }
+  #more { margin-top: 12px; color: #c3c9d3; font-size: 16px; line-height: 1.45; }
+  ul { padding: 0; list-style: none; border-top: 1px solid var(--hairline); }
+  ul:empty { display: none; }
+  li { display: grid; grid-template-columns: auto 1fr; gap: 2px 16px; padding: 13px 0; border-bottom: 1px solid var(--hairline); font-size: 15px; line-height: 1.4; }
+  li b { font-weight: 400; color: var(--muted); }
+  li span { text-align: right; }
+  li .ok::before, li .warn::before { content: ""; display: inline-block; width: 7px; height: 7px; margin: 0 8px 1px 0; border-radius: 50%; background: currentColor; }
+  li .ok { color: var(--ink); } li .ok::before { color: #6fcf97; }
+  li .warn { color: #e8b95c; }
+  li small { grid-column: 1 / -1; color: var(--muted); font-size: 13px; }
+  #do { width: 100%; min-height: 56px; border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 8px; background: none; color: var(--ink); font: 500 16px system-ui, sans-serif; }
+  #do.main { border-color: #eceef1; background: #eceef1; color: #050608; }
+  #do:active { opacity: 0.8; }
+  [hidden] { display: none; }
+  @media (orientation: landscape) {
+    body { display: grid; grid-template: 1fr auto auto auto 1fr / 1fr 1fr; gap: 12px 32px; }
+    body > * { grid-column: 2; }
+    #talk { grid-column: 1; grid-row: 1 / -1; height: 100%; }
+    .says { grid-row: 2; text-align: left; } ul { grid-row: 3; } #do { grid-row: 4; min-height: 48px; }
+    .reactor { width: min(44vw, 84vh); } h1 { font-size: 28px; } li { padding: 8px 0; } li small { display: none; }
+  }
+</style>
+<body data-view="voice">
+  <button id="talk" aria-label="Talk to Mikey"><div class="reactor"><canvas id="reactor"></canvas></div></button>
+  <div class="says" aria-live="polite"><h1 id="title"></h1><p id="more"></p></div>
+  <ul id="rows"></ul>
+  <button id="do" hidden></button>
+  <script src="reactor.js"></script>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const light = reactor($("reactor"), (yes) => document.body.classList.toggle("no-light", !yes), 700);
+    light?.start();
+    $("talk").onclick = () => { location.href = "mikey:talk"; };
+    $("do").onclick = () => { location.href = "mikey:do"; };
+    /** {lit, title, more, button, main, rows: [[name, value, "ok" | "warn" | "", what to do]]} */
+    function show(it) {
+      light?.set(it.lit ? "listening" : "off", 0);
+      document.body.classList.toggle("lit", it.lit);
+      $("talk").disabled = !it.lit;
+      for (const [id, text] of [["title", it.title], ["more", it.more]]) if ($(id).textContent !== text) $(id).textContent = text;
+      $("do").textContent = it.button;
+      $("do").hidden = !it.button;
+      $("do").classList.toggle("main", it.main);
+      $("rows").replaceChildren(...it.rows.map(([name, value, how, help]) => {
+        const li = document.createElement("li");
+        for (const [tag, text, as] of [["b", name, ""], ["span", value, how], ["small", help, ""]]) {
+          if (!text) continue;
+          const e = document.createElement(tag);
+          e.textContent = text;
+          e.className = as;
+          li.append(e);
+        }
+        return li;
+      }));
+    }
+  </script>
+</body>
+</html>

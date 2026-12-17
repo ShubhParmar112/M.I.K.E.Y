@@ -8,7 +8,17 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.VIBRATE" />
-    <application android:label="Mikey" android:icon="@drawable/icon" android:allowBackup="false"
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+    <!-- What he looks for on the phone when the computer is away: apps to open, and a voice. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
+    </queries>
+    <application android:label="Mikey" android:icon="@mipmap/icon" android:roundIcon="@mipmap/icon" android:allowBackup="false"
+        android:networkSecurityConfig="@xml/network"
         android:extractNativeLibs="true" android:hardwareAccelerated="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask">

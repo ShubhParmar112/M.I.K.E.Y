@@ -383,7 +383,7 @@ computer has, then listens six seconds more, so a conversation needs his name on
 
 - **What is heard.** The name is listened for on the phone, with a small offline model
   (Vosk); nothing leaves it before that. Then the recording goes to this computer, over
-  Tailscale, and nowhere else.
+  Tailscale, and nowhere else; if the computer is off it stays on the phone.
 - **What needs a finger.** Anything that always asks shows Allow and Deny. A voice never
   approves, and on a phone locked with a PIN, Allow asks for the PIN first. But anybody
   in the room can call him and ask for the rest, as with the computer.
@@ -397,10 +397,41 @@ an NVIDIA card and Ollama installed, `uv run python -m core.voice.gpu` (500 MB, 
 the hearing to the card, which takes one second instead of two to ten; without it, or when
 the card is full, the processor does it.
 
-Building it needs a JDK and the Android SDK (platform 34), and downloads 50 MB the first time.
+Building it needs a JDK and the Android SDK (platform 34), and downloads 140 MB the first time.
 
-What it does not do: work while this computer is off, or finish a reply after the
-page is closed. A reply cut off that way is stopped and says so.
+If websites do not load on the phone while Tailscale is on, add a nameserver under DNS in the
+Tailscale admin console: an iPhone hotspot gives the phone none that Tailscale can use.
+
+**When this computer is off or out of reach**, the Android phone goes on by itself
+(`Alone.java`), and says so on the screen. It makes out your words with the offline model it
+already has and answers in its own British voice, with no key:
+
+| Say | What happens |
+|---|---|
+| "what time is it", "what's the date", "battery" | says it |
+| "set a timer for ten minutes", "wake me up at seven", "remind me to call mum at five" | sets it in the phone's clock, within the next day |
+| "open YouTube", "play lo-fi on YouTube", "google best pizza in pune" | opens it there |
+| "torch on", "volume to 30", "mute", "pause", "next song" | does that |
+| "weather in Mumbai", "will it rain tomorrow" | asks Open-Meteo; the first city you name is the one it remembers |
+| "who is Albert Einstein", "tell me about photosynthesis" | reads the Wikipedia article of exactly that name |
+| "what is seventeen times six", "fifteen percent of two hundred" | works it out; the model is never asked for sums |
+| "why is the sky blue", "how do I get a coffee stain out" | asks the small model on the phone, if it is there |
+
+**The small model** (Qwen3.5 2B, run by llama.cpp, `Brain.java`) is put there once with
+`uv run mikey android --app --brain`: 1.2 GB, best done with the cable. It can only talk, and
+nothing it says is carried out. It is wrong now and then and sounds sure, so the screen says when an
+answer is its own, and he says it aloud once in a conversation. It invents people, so "who is ..."
+never goes to it. On the Realme X7 the first answer takes about 15 seconds and the next ones
+7 or 8, it needs 1.7 GB of free memory, and it is stopped after five quiet minutes.
+
+Your memory, files, messages and the news need the computer, and he says that instead of
+guessing. The sound and the model's questions never leave the phone; a city goes to Open-Meteo
+and a subject to Wikipedia, nothing else. What is asked this way is not added to his memory.
+English only, and the phone's hearing mishears more than the computer does. The next "Hey
+Mikey" after the computer is back uses it again.
+
+What it does not do: the same for the iPhone, whose page comes from this computer, or finish a
+reply after the page is closed. A reply cut off that way is stopped and says so.
 
 **Any window on this computer.** The same works here: "in Chrome, add the blue one to the
 basket" or "turn on dark mode in Settings". MIKEY reads a window with a number on each thing

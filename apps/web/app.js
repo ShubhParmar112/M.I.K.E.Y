@@ -2,6 +2,7 @@
 // previews and memories can contain text written by strangers.
 
 import { HERE, LISTENER, ears } from "./ears.js";
+import { answer, follow } from "./answer.js";
 import { reactor } from "./reactor.js";
 import * as wire from "./wire.js";
 
@@ -522,7 +523,7 @@ function showTurns(turns) {
   const earlier = turns.slice(0, -1).reverse();
   const said = current ? readAnswer(current.said).body : "";
   put("voice-heard", current?.heard ?? "");
-  if (put("voice-said", said)) $("voice-said").scrollTop = 0;
+  answer($("voice-said"), said);
   const long = said.length > 110;
   $("voice-said").classList.toggle("long", long);
   $("voice-said").tabIndex = long ? 0 : -1; // so the arrow keys can scroll it
@@ -547,7 +548,7 @@ const hearing = ears({
   live: (text) => {
     if (!text) return;
     put("voice-heard", "");
-    put("voice-said", text);
+    answer($("voice-said"), text);
     $("voice-said").classList.remove("long");
     liveAt = Date.now();
   },
@@ -589,7 +590,7 @@ function showVoice(now) {
     shownTurns = turns;
     showTurns(now.turns);
   }
-  if (now.state === "off") put("voice-said", "Run mikey jarvis on your computer to start it");
+  if (now.state === "off") answer($("voice-said"), "Run mikey jarvis on your computer to start it");
 }
 
 // --- voice on the phone: its own microphone and speaker, the computer's Whisper ---
@@ -610,6 +611,7 @@ const spoke = () => {
   if (url) location.href = url;
 };
 voiceOut.onended = voiceOut.onerror = spoke;
+voiceOut.onplaying = () => phoneNow.state === "speaking" && follow($("voice-said"), voiceOut.duration * 1000);
 
 /** The answer in the computer's voice, so Mikey sounds the same everywhere; the phone's own if that fails. */
 async function phoneSay(final) {

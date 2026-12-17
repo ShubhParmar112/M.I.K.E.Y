@@ -31,6 +31,8 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 /**
@@ -39,7 +41,8 @@ import java.util.regex.Pattern;
  * Waiting for the name (Ear.java) happens on the phone and nothing leaves it. Once called,
  * what is said until a pause goes to the person's own computer, which hears, thinks and
  * answers in the voice it always has. Then he listens for a few seconds more, so that a
- * conversation needs his name only once.
+ * conversation needs his name only once. While the computer is off or out of reach, the
+ * phone does what it can by itself (Alone.java).
  */
 public final class ListenService extends Service {
     static volatile ListenService on;
@@ -58,6 +61,9 @@ public final class ListenService extends Service {
     volatile Mode mode = Mode.ASLEEP;
     private volatile int turn; // goes up when he is stopped or called again, and what was going on gives up
     private volatile Gateway gateway;
+    private volatile boolean away; // the computer, when it was last tried
+    private volatile CountDownLatch known; // open once it has been tried for this call
+    private Alone alone;
     private String session = "";
     private long lastUsed;
 
@@ -85,7 +91,7 @@ public final class ListenService extends Service {
             new Intent(this, ListenService.class).setAction(STOP), PendingIntent.FLAG_IMMUTABLE);
         PendingIntent open = PendingIntent.getActivity(this, 0,
             new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
-        startForeground(1, new Notification.Builder(this, "ear").setSmallIcon(android.R.drawable.ic_btn_speak_now)
+        startForeground(1, new Notification.Builder(this, "ear").setSmallIcon(R.drawable.mark)
             .setContentTitle("Say “Hey Mikey”").setContentIntent(open).setOngoing(true)
             .addAction(new Notification.Action.Builder(null, "Stop listening", stop).build()).build(),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
@@ -113,6 +119,8 @@ public final class ListenService extends Service {
         quietNow();
         hide();
         if (face != null) face.end();
+        main.removeCallbacks(rest);
+        synchronized (this) { if (alone != null) alone.end(); }
         awake.release();
         super.onDestroy();
     }
@@ -141,14 +149,26 @@ public final class ListenService extends Service {
         listenFor(turn, Ear.WAIT_FIRST);
         main.post(this::quietNow);
         gateway = new Gateway(this);
+        CountDownLatch looked = known = new CountDownLatch(1);
+        int mine = turn;
         new Thread(() -> {
+            boolean there = new Gateway(this).there();
+            if (mine == turn) away = !there;
+            looked.countDown();
+            if (!there) {
+                alone(); // his voice takes a moment to start
+                return;
+            }
             try {
                 new Gateway(this).ready();
             } catch (IOException e) {
                 Log.i(TAG, "not ready: " + e); // and said, if there is a question
             }
         }).start();
-        if (System.currentTimeMillis() - lastUsed > 10 * 60_000) session = "android-" + System.currentTimeMillis();
+        if (System.currentTimeMillis() - lastUsed > 10 * 60_000) {
+            session = "android-" + System.currentTimeMillis();
+            if (alone != null) alone.afresh();
+        }
         lastUsed = System.currentTimeMillis();
         getSystemService(Vibrator.class).vibrate(VibrationEffect.createOneShot(35, VibrationEffect.DEFAULT_AMPLITUDE));
         main.post(() -> {
@@ -189,25 +209,45 @@ public final class ListenService extends Service {
 
     private void talk(byte[] wav, int mine) {
         Gateway to = gateway;
-        String said = "";
+        String said = "", language = "en";
         try {
             look("hearing", 0);
             tell(mine, "Making out what you said", "", "");
-            JSONObject heard = to.hear(wav);
+            // Away the last time: not waited for again, and if it is back that is known by now.
+            if (!away) known.await(6, TimeUnit.SECONDS);
+            if (!away) try {
+                JSONObject heard = to.hear(wav);
+                said = heard.optString("text");
+                language = heard.optString("language", "en");
+            } catch (IOException e) {
+                if (mine != turn) return; // hung up on purpose
+                Log.i(TAG, "by himself: " + e);
+                away = true;
+            }
+            if (away) said = ear.words(wav);
             if (mine != turn) return;
-            said = NAME_FIRST.matcher(heard.optString("text").trim()).replaceFirst("").trim();
+            said = NAME_FIRST.matcher(said.trim()).replaceFirst("").trim();
             if (said.isEmpty()) { // only his name, or nothing he could make out
                 tell(mine, "Listening", "", "");
                 listenFor(mine, Ear.WAIT_NEXT);
                 return;
             }
             if (ENOUGH.matcher(said).matches()) { sleep(); return; }
+            if (away && said.indexOf(' ') < 0 && Asked.of(said, 0) == null) { // a "yeah" to somebody else in the room
+                tell(mine, "Listening", "", "");
+                listenFor(mine, Ear.WAIT_NEXT);
+                return;
+            }
             String request = said;
             Log.i(TAG, "understood");
             look("thinking", 0);
             tell(mine, "Thinking", request, "");
+            if (away) {
+                byHimself(request, mine);
+                return;
+            }
             JSONObject[] answer = {null};
-            to.turn(session, said, heard.optString("language", "en"),
+            to.turn(session, said, language,
                 e -> { if (mine == turn) happened(e, request, mine, answer); });
             if (mine != turn) return;
             lastUsed = System.currentTimeMillis();
@@ -215,22 +255,60 @@ public final class ListenService extends Service {
             String text = answer[0].optString("text").replaceAll("[*_`#]+", "");
             Log.i(TAG, "answered");
             tell(mine, "", request, text); // to read while his voice is made
-            byte[] voice = to.say(answer[0]);
+            byte[] voice;
+            try {
+                voice = to.say(answer[0]);
+            } catch (IOException e) {
+                if (mine != turn) return;
+                Log.i(TAG, "in the phone's voice: " + e);
+                try {
+                    voice = alone().say(text);
+                } catch (IOException none) {
+                    later(mine); // the answer itself is there to read
+                    return;
+                }
+            }
             if (mine != turn) return;
             speak(voice, mine);
-        } catch (IOException | JSONException e) {
+        } catch (IOException | JSONException | InterruptedException e) {
             if (mine != turn) return; // hung up on purpose
             Log.w(TAG, "the computer", e);
-            tell(mine, "", said, to.paired()
-                ? "I can’t reach your computer. Check that it is on, and that Tailscale is connected here."
-                : "I’m not connected to your computer yet.");
+            tell(mine, "", said, away ? "I could not make that out on my own, and your computer is out of reach."
+                : "I lost your computer before it had finished. Part of it may be done already.");
             later(mine);
         }
     }
 
-    /** This is read, not heard: his voice is made on the computer. */
+    private final Runnable rest = () -> { if (alone != null) alone.rest(); };
+
+    private synchronized Alone alone() {
+        if (alone == null) alone = new Alone(this);
+        return alone;
+    }
+
+    /** Without the computer. */
+    private void byHimself(String request, int mine) {
+        Alone.Reply reply = alone().answer(request);
+        if (mine != turn) return;
+        lastUsed = System.currentTimeMillis();
+        Log.i(TAG, reply.guess ? "answered alone, by the model" : "answered alone");
+        main.removeCallbacks(rest);
+        main.postDelayed(rest, 5 * 60_000);
+        if (reply.opened) main.post(() -> { if (mine == turn) { usingPhone = true; show(true); } });
+        tell(mine, reply.guess ? "From the small model on this phone" : "On my own, without your computer", request, reply.text);
+        try {
+            byte[] voice = alone().say(reply.text);
+            if (mine == turn) speak(voice, mine);
+        } catch (IOException e) {
+            Log.w(TAG, "no voice", e);
+            later(mine); // it can still be read
+        }
+    }
+
+    /** This is read, not heard. */
     private void later(int mine) {
         look("asleep", 0);
+        main.post(() -> { if (mine == turn && face != null) face.speaks(0); });
         main.postDelayed(() -> { if (mine == turn) sleep(); }, 6000);
     }
 
@@ -329,6 +407,7 @@ public final class ListenService extends Service {
                 player.prepare();
                 if (enter(mine, Mode.SPEAKING)) {
                     player.start();
+                    if (face != null) face.speaks(player.getDuration());
                     Log.i(TAG, "speaking");
                 } else {
                     quietNow();
@@ -358,7 +437,7 @@ public final class ListenService extends Service {
     }
 
     private void say(String now, String heard, String answer) {
-        if (face != null) face.words(now, heard, answer);
+        if (face != null) face.words(now, heard, answer, !answer.isEmpty());
     }
 
     void look(String name, double level) {

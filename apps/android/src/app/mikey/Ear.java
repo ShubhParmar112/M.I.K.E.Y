@@ -20,6 +20,7 @@ import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.regex.Pattern;
 
 /** The microphone: waits for his name with a small offline model, then records one request. */
@@ -42,6 +43,8 @@ final class Ear extends Thread {
     private volatile boolean fresh;
     private volatile int wait = WAIT_FIRST;
     private final ListenService him;
+    private final Object using = new Object();
+    private Model model; // only with `using` held: closed under somebody, it takes the app down
 
     Ear(ListenService him) {
         super("ear");
@@ -55,11 +58,11 @@ final class Ear extends Thread {
     }
 
     @Override public void run() {
-        Model model;
         Recognizer name;
         try {
-            model = new Model(unpacked(him).getPath());
-            name = new Recognizer(model, RATE, NAMES);
+            Model read = new Model(unpacked(him).getPath());
+            synchronized (using) { model = read; }
+            name = new Recognizer(read, RATE, NAMES);
         } catch (IOException e) {
             Log.e(TAG, "cannot listen for the name", e);
             him.stopSelf();
@@ -79,7 +82,10 @@ final class Ear extends Thread {
         } finally {
             if (mic != null) mic.release();
             name.close();
-            model.close();
+            synchronized (using) {
+                model.close();
+                model = null;
+            }
         }
     }
 
@@ -174,6 +180,18 @@ final class Ear extends Thread {
             }
             Log.i(TAG, "heard " + said.size() / CHUNK / 2 + " tenths, peak " + (int) peak + ", floor " + (int) floor);
             him.said(wav(louder(said.toByteArray())));
+        }
+    }
+
+    /** What was said, made out on the phone: rougher than the computer's hearing, and English only. */
+    String words(byte[] wav) throws IOException {
+        synchronized (using) {
+            if (model == null) throw new IOException("not listening");
+            try (Recognizer any = new Recognizer(model, RATE)) {
+                byte[] sound = Arrays.copyOfRange(wav, 44, wav.length); // after the header wav() puts there
+                any.acceptWaveForm(sound, sound.length);
+                return words(any.getFinalResult());
+            }
         }
     }
 

@@ -9,6 +9,7 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
@@ -34,7 +35,7 @@ final class Face extends FrameLayout {
     private final Button allow, deny;
     private final Runnable stop;
     private boolean ready, small;
-    private String words = "words('', '', '')", shape = "shape(true, false, false)";
+    private String words = "words('', '', '', false)", shape = "shape(true, false, false)";
 
     Face(Context context, Runnable stop) {
         super(context);
@@ -53,9 +54,15 @@ final class Face extends FrameLayout {
         });
         room.loadUrl("file:///android_asset/face.html");
         room.setContentDescription("Mikey. Tap to stop.");
-        room.setOnTouchListener((v, e) -> {
-            if (e.getAction() == MotionEvent.ACTION_UP) stop.run();
-            return true;
+        int slip = ViewConfiguration.get(context).getScaledTouchSlop();
+        float[] from = {0, 0};
+        room.setOnTouchListener((v, e) -> { // a tap stops him; a drag is somebody reading, and is the page's
+            if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                from[0] = e.getX();
+                from[1] = e.getY();
+            } else if (e.getAction() == MotionEvent.ACTION_UP
+                && Math.hypot(e.getX() - from[0], e.getY() - from[1]) < slip) stop.run();
+            return false;
         });
         addView(room, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
@@ -122,9 +129,16 @@ final class Face extends FrameLayout {
 
     void light(String name, double level) { run("show('" + name + "'," + Math.min(1, level) + ")"); }
 
-    void words(String now, String said, String reply) {
-        words = "words(" + JSONObject.quote(now) + "," + JSONObject.quote(said) + "," + JSONObject.quote(reply) + ")";
+    /** `soon`: the answer is about to be spoken as well. */
+    void words(String now, String said, String reply, boolean soon) {
+        words = "words(" + JSONObject.quote(now) + "," + JSONObject.quote(said) + "," + JSONObject.quote(reply) + "," + soon + ")";
         run(words);
+    }
+
+    /** The voice begins, and the words light up with it. 0: there is none, so all of them at once. */
+    void speaks(int ms) {
+        words = words.replaceFirst("true\\)$", "false)"); // for a page that is still loading
+        run("speaks(" + ms + ")");
     }
 
     void state(String now) { run("put('voice-state'," + JSONObject.quote(now) + ")"); }

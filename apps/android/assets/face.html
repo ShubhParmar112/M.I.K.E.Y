@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, viewport-fit=cover">
 <title>Mikey</title>
-<!-- style.css and reactor.js are the ones from apps/web, put here by build.py: the same room on every screen. -->
+<!-- style.css, reactor.js and answer.js are the ones from apps/web, put here by build.py: the same room on every screen. -->
 <link rel="stylesheet" href="style.css">
 <style>
   html, body { height: 100%; overflow: hidden; user-select: none; -webkit-tap-highlight-color: transparent; }
@@ -18,13 +18,30 @@
       radial-gradient(circle 62vmin at 50% 40%, var(--light), transparent),
       radial-gradient(130vmax 85vmax at 50% 34%, var(--wash), transparent 68%);
   }
-  #voice-said { font-size: 34px; line-height: 1.2; }
-  #voice-said.some { font-size: 24px; line-height: 1.35; }
-  #voice-said.long { max-height: 34vh; font-size: 19px; }
+  .stage { gap: 12px; }
+  .words { min-height: 0; gap: 4px; }
+  #voice-state:empty, #voice-heard:empty, #voice-said:empty { display: none; }
+  #voice-heard { flex-shrink: 0; font-size: 15px; line-height: 1.4; }
+  #voice-said { min-height: 0; font-size: 19px; }
+  #voice-said .lead { font-size: 42px; font-weight: 300; line-height: 1.12; }
+  #voice-said.long { max-height: none; font-size: 18px; padding-right: 0; scrollbar-width: none; }
+  #voice-said.long .lead { font-size: 30px; }
+  /* Nobody has begun to speak it yet: dimmed, so that the voice can light it. */
+  #voice-said.soon .w { opacity: 0.5; }
   .reactor { width: 100vw; width: min(100vw, 50vh); margin: auto 0 0; transform: scale(0.94); transition: transform 700ms cubic-bezier(0.22, 1, 0.36, 1), width 400ms ease-out; }
   .wordy .reactor { width: min(92vw, 38vh); }
   .up .reactor { transform: none; }
-  #hint { color: var(--muted); font-size: 14px; }
+  #hint { flex-shrink: 0; padding-top: 12px; color: var(--muted); font-size: 13px; }
+  /* On its side: the light on the left, the words beside it. */
+  @media (orientation: landscape) {
+    .stage { display: grid; grid-template: 1fr auto minmax(0, auto) auto 1fr / 1fr 1fr; gap: 0 32px; padding: 16px 24px; text-align: left; }
+    .stage > * { grid-column: 2; }
+    .reactor, .wordy .reactor { grid-column: 1; grid-row: 1 / -1; align-self: center; justify-self: center; width: min(44vw, 92vh); margin: 0; }
+    #voice-state { grid-row: 2; }
+    .words { grid-row: 3; align-items: flex-start; max-height: calc(100vh - 100px); margin: 0; }
+    #hint { grid-row: 4; padding-top: 8px; }
+    body[data-view="voice"] { background-image: radial-gradient(circle 70vmin at 26% 50%, var(--light), transparent), radial-gradient(130vmax 85vmax at 30% 50%, var(--wash), transparent 68%); }
+  }
   /* Room for the question that needs a finger, which the app draws below this. */
   .asking .stage { height: 56%; padding-bottom: 0; }
   .asking .reactor { width: min(80vw, 32vh); }
@@ -49,6 +66,7 @@
     </div>
   </section>
   <script src="reactor.js"></script>
+  <script src="answer.js"></script>
   <script>
     const $ = (id) => document.getElementById(id);
     const light = reactor($("reactor"), (yes) => $("voice").classList.toggle("no-light", !yes), 820);
@@ -65,13 +83,17 @@
       light?.set(state, level);
     }
     function put(id, text) { if ($(id).textContent !== text) $(id).textContent = text; }
-    function words(state, heard, said) {
+    function words(state, heard, said, soon) {
       put("voice-state", state);
       put("voice-heard", heard);
-      put("voice-said", said);
-      $("voice-said").classList.toggle("some", said.length > 40 && said.length <= 110);
+      if (answer($("voice-said"), said)) $("voice-said").classList.toggle("soon", soon);
       $("voice-said").classList.toggle("long", said.length > 110);
       document.body.classList.toggle("wordy", said.length > 110);
+    }
+    /** The voice begins, and takes this long. 0: there will be no voice. */
+    function speaks(ms) {
+      $("voice-said").classList.remove("soon");
+      follow($("voice-said"), ms);
     }
     function shape(up, small, asking) {
       const is = document.body.classList;

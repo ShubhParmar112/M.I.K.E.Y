@@ -168,6 +168,7 @@ def devices_cmd() -> None:
 def android_cmd(
     cable: bool = typer.Option(False, help="keep using the cable; do not switch to the network"),
     app_: bool = typer.Option(False, "--app", help='install the app that answers to "Hey Mikey" there'),
+    brain: bool = typer.Option(False, help="with --app: also the small model it thinks with when this computer is off (1.2 GB)"),
 ) -> None:
     """Connect the Android phone Mikey uses by himself. Plug it in the first time, and
     again after the phone restarts."""
@@ -175,7 +176,7 @@ def android_cmd(
 
     phone = Android(CONFIG.home)
     if app_:
-        _install_android_app(phone)
+        _install_android_app(phone, brain)
         return
     try:
         console.print(f"[green]connected:[/green] {phone.about()}")
@@ -187,9 +188,9 @@ def android_cmd(
         raise typer.Exit(1) from None
 
 
-def _install_android_app(phone: Any) -> None:
-    from apps.android.build import build
-    from apps.android.install import APP, DEVICE, install, tailnet_url
+def _install_android_app(phone: Any, brain: bool) -> None:
+    from apps.android.build import BRAIN, build, fetch
+    from apps.android.install import APP, DEVICE, give_brain, install, tailnet_url
     from core.reach.android import PhoneError
 
     url = tailnet_url()
@@ -201,6 +202,9 @@ def _install_android_app(phone: Any) -> None:
         apk = build()
         console.print(f"[dim]installing it on {phone.about()}…[/dim]")
         left = install(phone, apk, url, _devices().enrol(DEVICE)[1])
+        if brain:
+            console.print("[dim]its own small model: 1.2 GB, which takes a while without a cable…[/dim]")
+            give_brain(phone, fetch(BRAIN))
     except (PhoneError, SystemExit) as exc:
         console.print(f"[red]{exc}[/red]", highlight=False)
         raise typer.Exit(1) from None

@@ -25,10 +25,24 @@ def tailnet_url() -> str:
     return f"https://{name}" if name else ""
 
 
+def give_brain(phone: Android, model: Path) -> bool:
+    """Puts the phone's own small model there. False if it was there already."""
+    serial, there = phone.serial(), f"/sdcard/Android/data/{APP}/files/{model.name}"
+    size = model.stat().st_size
+    if phone._shell(f"stat -c %s {there} 2>/dev/null || true").strip() == str(size):
+        return False
+    phone._shell(f"mkdir -p {Path(there).parent.as_posix()}")
+    phone._adb("-s", serial, "push", str(model), f"{there}.part", seconds=3600)  # a cut-off copy is never taken for the model
+    phone._shell(f"mv {there}.part {there}")
+    return True
+
+
 def install(phone: Android, apk: Path, url: str, token: str) -> list[str]:
     """Returns what could not be set by itself, for the person to do."""
     serial = phone.serial()
-    phone._adb("-s", serial, "install", "-r", "-g", str(apk), seconds=240)
+    # Sent piece by piece, as adb likes to, it counts as still downloading: the home screen
+    # shrinks its icon and draws a frame around it.
+    phone._adb("-s", serial, "install", "--no-incremental", "-r", "-g", str(apk), seconds=240)
     left = []
     for what, command in (
         ("allow the microphone for Mikey", f"pm grant {APP} android.permission.RECORD_AUDIO"),
